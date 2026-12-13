@@ -462,7 +462,7 @@ func TestScanIngestNmapFilteredInconclusive(t *testing.T) {
 </ports></host></nmaprun>`
 		s := parseScan(t, "nmap-xml", xml)
 		checkScanFacts(t, s)
-		if want := nmap: host 198.51.100.11 has 0 open ports: ; 1 filtered: net-unreach"; s.Facts[0].Summary != want {
+		if want := "nmap: host 198.51.100.11 has 0 open ports: ; 1 filtered: net-unreach"; s.Facts[0].Summary != want {
 			t.Fatalf("summary = %q, want %q", s.Facts[0].Summary, want)
 		}
 		if len(s.Assets) != 1 || s.Assets[0].Type != "ip" || s.Assets[0].IP != "198.51.100.11" {
@@ -566,7 +566,7 @@ func TestScanIngestNmapFilteredInconclusive(t *testing.T) {
 </host></nmaprun>`
 		s := parseScan(t, "nmap-xml", xml)
 		checkScanFacts(t, s)
-		if want := nmap: host 198.51.100.15 scan inconclusive (0 open ports; 10 filtered)"; s.Facts[0].Summary != want {
+		if want := "nmap: host 198.51.100.15 scan inconclusive (0 open ports; 10 filtered)"; s.Facts[0].Summary != want {
 			t.Fatalf("summary = %q, want %q", s.Facts[0].Summary, want)
 		}
 		d := decodeScanDetail(t, s.Facts[0])
@@ -603,7 +603,7 @@ func TestScanIngestNmapFilteredInconclusive(t *testing.T) {
 </host></nmaprun>`
 		s := parseScan(t, "nmap-xml", xml)
 		checkScanFacts(t, s)
-		if want := nmap: host 198.51.100.17 scan inconclusive (0 open ports; 1 filtered: no-response)"; s.Facts[0].Summary != want {
+		if want := "nmap: host 198.51.100.17 scan inconclusive (0 open ports; 1 filtered: no-response)"; s.Facts[0].Summary != want {
 			t.Fatalf("summary = %q, want %q", s.Facts[0].Summary, want)
 		}
 		if len(s.Assets) != 0 {
