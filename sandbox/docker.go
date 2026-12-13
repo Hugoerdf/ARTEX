@@ -122,6 +122,11 @@ func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 type DockerBackend struct {
 	cfg            DockerConfig
 	http           *http.Client
+	// stream is a dedicated client for hijacked raw-stream endpoints
+	// (exec start): keep-alives are disabled so a connection carrying
+	// worker output frames can never return to the shared pool and
+	// contaminate the next daemon response (#1191).
+	stream *http.Client
 	mu             sync.Mutex
 	tasks          map[string]*taskContainers
 	runtimeChecked bool
@@ -192,10 +197,13 @@ func NewDockerBackend(cfg DockerConfig) *DockerBackend {
 			return d.DialContext(ctx, "unix", sock)
 		},
 	}
+	streamTr := tr.Clone()
+	streamTr.DisableKeepAlives = true
 	return &DockerBackend{
-		cfg:   cfg,
-		http:  &http.Client{Transport: tr},
-		tasks: map[string]*taskContainers{},
+		cfg:    cfg,
+		http:   &http.Client{Transport: tr},
+		stream: &http.Client{Transport: streamTr},
+		tasks:  map[string]*taskContainers{},
 	}
 }
 
@@ -216,6 +224,36 @@ func (b *DockerBackend) dockerDo(ctx context.Context, method, path string, body 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := b.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrDockerUnavailable, err)
+	}
+	return resp, nil
+}
+
+// dockerDoStream is dockerDo over the dedicated no-keepalive client, for
+// hijacked raw-stream endpoints whose bodies are not HTTP-framed.
+func (b *DockerBackend) dockerDoStream(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	var r io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		r = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://docker"+path, r)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Close = true
+	client := b.stream
+	if client == nil {
+		client = b.http
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrDockerUnavailable, err)
 	}
@@ -1537,7 +1575,7 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 	}
 
 	execStart := time.Now()
-	startResp, err := b.dockerDo(execCtx, http.MethodPost, "/exec/"+url.PathEscape(created.ID)+"/start", map[string]any{
+	startResp, err := b.dockerDoStream(execCtx, http.MethodPost, "/exec/"+url.PathEscape(created.ID)+"/start", map[string]any{
 		"Detach": false,
 		"Tty":    false,
 	})
@@ -1546,7 +1584,11 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 	}
 	defer startResp.Body.Close()
 	if startResp.StatusCode >= 300 {
-		return ExecResponse{}, errors.Join(fmt.Errorf("start exec: HTTP %d", startResp.StatusCode), cleanup(ctx))
+		raw, _ := io.ReadAll(io.LimitReader(startResp.Body, 4096))
+		return ExecResponse{}, errors.Join(fmt.Errorf("start exec: HTTP %d: %s", startResp.StatusCode, string(raw)), cleanup(ctx))
+	}
+	if ct := startResp.Header.Get("Content-Type"); ct != "" && !strings.HasPrefix(ct, "application/vnd.docker.raw-stream") {
+		return ExecResponse{}, errors.Join(fmt.Errorf("start exec: unexpected content type %q", ct), cleanup(ctx))
 	}
 
 	stdout, stderr, truncated, streamErr := demuxDockerStream(startResp.Body, MaxOutputBytes)
@@ -1808,6 +1850,9 @@ func demuxDockerStream(r io.Reader, maxBytes int) (stdout, stderr string, trunca
 		frameLen := int64(binary.BigEndian.Uint32(hdr[4:8]))
 		if frameLen <= 0 {
 			continue
+		}
+		if frameLen > 16<<20 {
+			return outBuf.String(), errBuf.String(), truncated, fmt.Errorf("docker stream frame too large: %d bytes", frameLen)
 		}
 		var dst *bytes.Buffer
 		if streamType == 2 {
