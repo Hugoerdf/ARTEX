@@ -231,6 +231,63 @@ func marshalJSONBArray(items []map[string]any) (string, error) {
 	return "{" + strings.Join(parts, ",") + "}", nil
 }
 
+// mergedSealedAuth merges incoming auth entries into the stored value and
+// returns the sealed JSONB text to persist. The stored value may be a sealed
+// envelope or a legacy plaintext JSON array (before the startup backfill);
+// either way the result is sealed, so an upsert also migrates the row.
+// Entries dedupe by canonical JSON, matching the old SQL merge
+// (DISTINCT ON elem::text over assets.auth || EXCLUDED.auth); callers hold
+// the company-scope advisory lock, so the read-merge-write is serialized.
+func mergedSealedAuth(existingRaw string, incoming []map[string]any) (string, error) {
+	plain, err := openSecret(colAssetAuth, existingRaw)
+	if err != nil {
+		return "", err
+	}
+	var merged []map[string]any
+	if plain != "" {
+		if err := json.Unmarshal([]byte(plain), &merged); err != nil {
+			return "", fmt.Errorf("assets.auth: stored value is not a JSON array: %w", err)
+		}
+	}
+	seen := make(map[string]bool, len(merged))
+	for _, item := range merged {
+		key, err := json.Marshal(item)
+		if err != nil {
+			return "", err
+		}
+		seen[string(key)] = true
+	}
+	for _, item := range incoming {
+		key, err := json.Marshal(item)
+		if err != nil {
+			return "", err
+		}
+		if !seen[string(key)] {
+			seen[string(key)] = true
+			merged = append(merged, item)
+		}
+	}
+	if len(merged) == 0 {
+		return "[]", nil
+	}
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return "", err
+	}
+	return sealSecret(colAssetAuth, string(raw))
+}
+
+// existingAuthRaw reads the stored auth of the row an upsert will conflict
+// with, for mergedSealedAuth. No row yet reads as an empty array.
+func (s *AssetStore) existingAuthRaw(where string, args ...any) (string, error) {
+	var raw string
+	err := s.tx.QueryRow(`SELECT auth::text FROM assets WHERE `+where+` FOR UPDATE`, args...).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return "[]", nil
+	}
+	return raw, err
+}
+
 func marshalStringArray(items []string) string {
 	if len(items) == 0 {
 		return "{}"
@@ -703,7 +760,11 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	}
 
 	techsArr := marshalStringArray(req.Technologies)
-	authJSON, err := marshalJSONBArray(req.Auth)
+	existingAuth, err := s.existingAuthRaw(`url = $1 AND type = 'service' AND service_type = 'http'`, normURL)
+	if err != nil {
+		return 0, err
+	}
+	authJSON, err := mergedSealedAuth(existingAuth, req.Auth)
 	if err != nil {
 		return 0, err
 	}
@@ -735,7 +796,7 @@ INSERT INTO assets(
 VALUES (
     'service', $1, 'http', $2, $3, $4, $5, $6,
     $7::cidr, $8, $9::text[], $10, $11, $12,
-    $13::jsonb[], $14, 'scope', $15::bigint[]
+    $13::jsonb, $14, 'scope', $15::bigint[]
 )
 ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
     status_code    = COALESCE(EXCLUDED.status_code,    assets.status_code),
@@ -745,12 +806,7 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
     ip             = COALESCE(EXCLUDED.ip,             assets.ip),
     c_segment      = COALESCE(EXCLUDED.c_segment,      assets.c_segment),
     technologies   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.technologies || EXCLUDED.technologies))),
-    auth           = (
-        SELECT ARRAY(
-            SELECT DISTINCT ON (elem::text) elem
-            FROM unnest(assets.auth || EXCLUDED.auth) AS elem
-        )
-    ),
+    auth           = EXCLUDED.auth,
     task_ids       = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     `+upsertCompanyKeepExplicit+`
     last_seen      = now()
@@ -844,7 +900,13 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 		taskIDs = "{}"
 	}
 
-	authJSON, err := marshalJSONBArray(req.Auth)
+	existingAuth, err := s.existingAuthRaw(
+		`COALESCE(domain,'') = $1 AND COALESCE(ip,'') = $2 AND port = $3 AND service_name = $4 AND type = 'service' AND service_type = 'other'`,
+		domain, req.IP, req.Port, serviceName)
+	if err != nil {
+		return 0, err
+	}
+	authJSON, err := mergedSealedAuth(existingAuth, req.Auth)
 	if err != nil {
 		return 0, err
 	}
@@ -869,17 +931,12 @@ INSERT INTO assets(
     type, service_type, service_name, domain, ip, port, root_domain,
     c_segment, auth, company_id, company_source, task_ids
 )
-VALUES ('service', 'other', $1, $2, $3, $4, $5, $6::cidr, $7::jsonb[], $8, 'scope', $9::bigint[])
+VALUES ('service', 'other', $1, $2, $3, $4, $5, $6::cidr, $7::jsonb, $8, 'scope', $9::bigint[])
 ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE type = 'service' AND service_type = 'other' DO UPDATE SET
     domain     = COALESCE(EXCLUDED.domain,     assets.domain),
     ip         = COALESCE(EXCLUDED.ip,         assets.ip),
     c_segment  = COALESCE(EXCLUDED.c_segment,  assets.c_segment),
-    auth       = (
-        SELECT ARRAY(
-            SELECT DISTINCT ON (elem::text) elem
-            FROM unnest(assets.auth || EXCLUDED.auth) AS elem
-        )
-    ),
+    auth       = EXCLUDED.auth,
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     `+upsertCompanyKeepExplicit+`
     last_seen  = now()
@@ -1294,7 +1351,7 @@ const assetSelectCols = `SELECT id, type, company_id, array_to_json(task_ids)::t
        COALESCE(category,''), COALESCE(app_description,''), COALESCE(app_icp,''),
        COALESCE(url,''), COALESCE(service_type,''), COALESCE(service_name,''),
        COALESCE(favicon_mmh3,''), status_code, content_length,
-       COALESCE(page_title,''), array_to_json(technologies)::text, array_to_json(auth)::text,
+       COALESCE(page_title,''), array_to_json(technologies)::text, auth::text,
        COALESCE(method,''), array_to_json(params)::text, extra, last_seen::text
 FROM assets`
 
@@ -1455,7 +1512,11 @@ func scanAssets(rows *sql.Rows) ([]*Asset, error) {
 			_ = json.Unmarshal(techsRaw, &a.Technologies)
 		}
 		if len(authRaw) > 0 {
-			_ = json.Unmarshal(authRaw, &a.Auth)
+			plain, err := openSecret(colAssetAuth, string(authRaw))
+			if err != nil {
+				return nil, err
+			}
+			_ = json.Unmarshal([]byte(plain), &a.Auth)
 		}
 		if len(paramsRaw) > 0 {
 			_ = json.Unmarshal(paramsRaw, &a.Params)

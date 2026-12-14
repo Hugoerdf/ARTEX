@@ -363,11 +363,15 @@ func TestUpsertHTTPServiceAuthAppend(t *testing.T) {
 		t.Errorf("dedup failed: %d vs %d", id2, id1)
 	}
 
-	// auth should have 2 items now
-	var authCnt int
-	d.QueryRow(`SELECT cardinality(auth) FROM assets WHERE id = $1`, id1).Scan(&authCnt)
-	if authCnt != 2 {
-		t.Errorf("auth append: want 2, got %d", authCnt)
+	// auth should have 2 items now, sealed at rest
+	var rawAuth string
+	d.QueryRow(`SELECT auth::text FROM assets WHERE id = $1`, id1).Scan(&rawAuth)
+	if !isSealed(colAssetAuth, rawAuth) || strings.Contains(rawAuth, `"admin"`) {
+		t.Errorf("auth not sealed at rest: %s", rawAuth)
+	}
+	got, err := av2.GetByIDs([]int64{id1})
+	if err != nil || len(got) != 1 || len(got[0].Auth) != 2 {
+		t.Errorf("auth append: want 2 items, got %+v err %v", got, err)
 	}
 }
 
@@ -442,10 +446,9 @@ func TestUpsertOtherServiceAuthAppend(t *testing.T) {
 		t.Fatalf("dedup or error: %v, ids %d vs %d", err, id2, id1)
 	}
 
-	var authCnt int
-	d.QueryRow(`SELECT cardinality(auth) FROM assets WHERE id = $1`, id1).Scan(&authCnt)
-	if authCnt != 2 {
-		t.Errorf("auth append: want 2, got %d", authCnt)
+	got, err := av2.GetByIDs([]int64{id1})
+	if err != nil || len(got) != 1 || len(got[0].Auth) != 2 {
+		t.Errorf("auth append: want 2 items, got %+v err %v", got, err)
 	}
 }
 
