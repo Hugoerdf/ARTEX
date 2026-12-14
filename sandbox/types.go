@@ -57,6 +57,10 @@ const (
 	// proxy sends a chained connection back here, and it is checked, pinned
 	// and dialled like any other connection of the proxy.
 	DefaultCaptureDirectPort = 3129
+	// EnvUpstreamProxy carries the operator's global proxy
+	// (ExecRequest.UpstreamProxy) to a task's egress proxy container. It is
+	// set on the proxy only, never on the worker (#907).
+	EnvUpstreamProxy = "ARTEX_UPSTREAM_PROXY"
 	// CaptureMarkerUser is the Proxy-Authorization user the egress proxy sends
 	// to the recording proxy; the password is "<direct leg port>:<token>".
 	CaptureMarkerUser = "artex-capture"
@@ -132,6 +136,12 @@ type ExecRequest struct {
 	ScopeDomains []string          `json:"scope_domains,omitempty"`
 	ScopeCIDRs   []string          `json:"scope_cidrs,omitempty"`
 	DenyRules    []DenyRule        `json:"deny_rules,omitempty"`
+	// UpstreamProxy is the operator's global proxy URL (http/https/socks5,
+	// optional credentials), refreshed by the panel on each exec like scope
+	// and deny rules. Empty means direct. The runner validates it, keeps it
+	// out of the worker, and hands it to the task's egress proxy only; a
+	// change recreates that proxy (fingerprint holds a hash, never the URL).
+	UpstreamProxy string `json:"upstream_proxy,omitempty"`
 	// Capture is set while traffic capture is on. A runner configured with a
 	// capture upstream then records the task's proxied HTTP(S) traffic and the
 	// worker trusts the recording CA; otherwise it only drops the panel's CA

@@ -42,6 +42,10 @@ type SandboxExecutor struct {
 	// carries it to the task's egress proxy, the only client the recording
 	// proxy opens the capture chain for.
 	CaptureToken func() string
+	// GlobalProxy returns the operator's global proxy URL (Manager.GlobalProxy),
+	// "" for direct. Each exec request carries the current value, like scope
+	// and deny rules, so a change applies to the next command (#907).
+	GlobalProxy func() string
 }
 
 var activeSandboxExecutor atomic.Pointer[SandboxExecutor]
@@ -195,6 +199,9 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		ScopeCIDRs:   info.ScopeCIDRs,
 		DenyRules:    info.DenyRules,
 		Capture:      sandboxCapture(ex),
+	}
+	if ex.GlobalProxy != nil {
+		req.UpstreamProxy = ex.GlobalProxy()
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	if err == nil {

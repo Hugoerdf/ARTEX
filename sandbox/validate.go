@@ -219,6 +219,14 @@ func ValidateExecRequest(req *ExecRequest) error {
 	if err := validateCapture(req.Capture); err != nil {
 		return err
 	}
+	if req.UpstreamProxy != "" {
+		// Same parser the egress proxy starts with, so a request cannot pass
+		// the door with a proxy the proxy would refuse. The error never
+		// quotes the value: it may carry credentials.
+		if _, err := ParseUpstreamProxy(req.UpstreamProxy); err != nil {
+			return fmt.Errorf("%w: upstream_proxy: %v", ErrBadRequest, err)
+		}
+	}
 	return ValidateEnv(req.Env)
 }
 
