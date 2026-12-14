@@ -341,6 +341,17 @@ func TestDemuxDockerStreamCapsAt1MiB(t *testing.T) {
 	}
 }
 
+func TestDemuxDockerStreamRejectsOversizedFrame(t *testing.T) {
+	var raw bytes.Buffer
+	hdr := make([]byte, 8)
+	hdr[0] = 1
+	binary.BigEndian.PutUint32(hdr[4:8], 1<<30)
+	raw.Write(hdr)
+	if _, _, _, err := demuxDockerStream(&raw, MaxOutputBytes); err == nil {
+		t.Fatal("oversized frame must error instead of discarding unbounded bytes")
+	}
+}
+
 type composeProject struct {
 	Networks map[string]struct {
 		Internal bool `json:"internal"`
