@@ -106,13 +106,13 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 // the `socks5h` scheme, so every navigation in the shared browser failed with
 // net::ERR_EMPTY_RESPONSE. An MCP server that needs SOCKS sets it in its
 // administrator profile.
-func mcpContainerEnv(proxy string) []string {
+func mcpContainerEnv(proxy, token string) []string {
 	env := []string{
 		"HOME=/home/exec", "LANG=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"PYTHONPYCACHEPREFIX=" + WorkerPycachePrefix, "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
 	}
 	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
-		env = append(env, key+"=http://"+proxy+":3128")
+		env = append(env, key+"=http://"+proxyAuthUserinfo(token)+proxy+":3128")
 	}
 	return append(env, "NO_PROXY=localhost,127.0.0.1", "no_proxy=localhost,127.0.0.1")
 }
@@ -129,7 +129,9 @@ func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name 
 		return "", err
 	}
 	config, _ := json.Marshal(p)
-	fingerprint := fmt.Sprintf("%x", sha256.Sum256(config))
+	// The token hash rides in the fingerprint: a rotated token recreates
+	// the MCP container, whose proxy URLs carry the old one.
+	fingerprint := fmt.Sprintf("%x", sha256.Sum256(append(config, egressTokenFingerprintPart(tc.egressToken)...)))
 	if m.id != "" {
 		if m.fingerprint == fingerprint && b.startContainer(ctx, m.id) == nil {
 			return m.id, nil
@@ -140,7 +142,7 @@ func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name 
 		m.id = ""
 	}
 	proxy := ProxyName(tc.taskID)
-	env := mcpContainerEnv(proxy)
+	env := mcpContainerEnv(proxy, tc.egressToken)
 	// The bridge applies only the administrator's explicit process environment.
 	containerName := mcpContainerName(tc.taskID, name)
 	id, err := b.createContainer(ctx, containerName, map[string]any{

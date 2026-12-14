@@ -107,7 +107,11 @@ func TestKubeExecCreatesIsolatedTaskAndRunsCommand(t *testing.T) {
 	// the request env, then artex-exec-wrap; every value is one argv element.
 	// The base env comes last so it wins over anything in the request.
 	wantArgv := []string{"/usr/bin/env", "-i", "-C", "/workspace/sub", "BAR=x=y", "FOO=a b; $(rm -rf /)"}
-	for _, kv := range workerBaseEnv(clusterIP) {
+	egressToken := envOf(dig(f.pod("artex-p-"+h), "spec", "containers", 0))[EnvEgressToken]
+	if egressToken == "" {
+		t.Fatal("proxy pod has no egress token")
+	}
+	for _, kv := range workerBaseEnv(clusterIP, egressToken) {
 		wantArgv = append(wantArgv, kv[0]+"="+kv[1])
 	}
 	wantArgv = append(wantArgv, "/usr/local/bin/artex-exec-wrap", strconv.Itoa(DefaultTimeoutMS), "--", "sh", "-c", "echo hi; echo err >&2")
@@ -176,7 +180,7 @@ func TestKubeExecCreatesIsolatedTaskAndRunsCommand(t *testing.T) {
 		}
 	}
 	env := envOf(c)
-	if env["HTTP_PROXY"] != "http://"+clusterIP+":3128" || env["ALL_PROXY"] != "socks5h://"+clusterIP+":1080" {
+	if env["HTTP_PROXY"] != "http://artex:"+egressToken+"@"+clusterIP+":3128" || env["ALL_PROXY"] != "socks5h://artex:"+egressToken+"@"+clusterIP+":1080" {
 		t.Errorf("worker proxy env = %v (clusterIP %s)", env, clusterIP)
 	}
 	for k := range env {
@@ -420,10 +424,10 @@ func TestKubeExecRevalidatesAndIPv6Proxy(t *testing.T) {
 	})
 	t.Run("IPv6 proxy", func(t *testing.T) {
 		env := map[string]string{}
-		for _, kv := range workerBaseEnv("fd00::1") {
+		for _, kv := range workerBaseEnv("fd00::1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") {
 			env[kv[0]] = kv[1]
 		}
-		if env["HTTP_PROXY"] != "http://[fd00::1]:3128" || env["ALL_PROXY"] != "socks5h://[fd00::1]:1080" {
+		if env["HTTP_PROXY"] != "http://artex:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef@[fd00::1]:3128" || env["ALL_PROXY"] != "socks5h://artex:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef@[fd00::1]:1080" {
 			t.Errorf("IPv6 proxy env = %v", env)
 		}
 	})

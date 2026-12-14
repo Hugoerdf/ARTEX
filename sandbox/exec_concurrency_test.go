@@ -73,7 +73,7 @@ func TestExecTimeoutStopsSiblingsButPreservesOtherTask(t *testing.T) {
 	b := newFakeDockerBackend(t, f)
 	a := seedTask(b, "a", "worker-a", "proxy-a", "net-a")
 	other := seedTask(b, "b", "worker-b", "proxy-b", "net-b")
-	a.scopeHash = scopeFingerprint(nil, nil, nil)
+	a.scopeHash = scopeFingerprint(nil, nil, nil) + egressTokenFingerprintPart("seed-token")
 	other.scopeHash = a.scopeHash
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -164,7 +164,7 @@ func TestEnsureTaskDoesNotRecreateDuringDelete(t *testing.T) {
 	})
 	b := newFakeDockerBackend(t, f)
 	tc := seedTask(b, "t1", "worker-1", "proxy-1", "net-1")
-	tc.scopeHash = scopeFingerprint(nil, nil, nil)
+	tc.scopeHash = scopeFingerprint(nil, nil, nil) + egressTokenFingerprintPart("seed-token")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var releaseOnce sync.Once

@@ -103,6 +103,12 @@ type taskContainers struct {
 	// carried ("" = direct); the egress proxy container holds it in its
 	// environment, the worker never sees it. Protected by cleanupMu.
 	upstreamProxy string
+	// egressToken is the per-task egress proxy token this runner minted;
+	// workerEgressToken is the token the current worker's proxy URLs
+	// carry ("" for a recovered worker, which is then recreated).
+	// Protected by cleanupMu.
+	egressToken       string
+	workerEgressToken string
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
@@ -358,12 +364,56 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 	}
 	n := len(b.tasks)
 	b.mu.Unlock()
+	// Adopt each removed proxy's egress token before it goes: the worker
+	// that survives recovery carries it in its proxy URLs, and the new
+	// proxy must require the same one. A proxy from before tokens
+	// existed has none; ensureTask then mints one and replaces the
+	// worker too.
+	for _, c := range list {
+		if c.Labels[LabelComponent] != ComponentProxy || ValidateTaskID(c.Labels[LabelTask]) != nil {
+			continue
+		}
+		if token := b.containerEnvValue(ctx, c.ID, EnvEgressToken); token != "" {
+			b.mu.Lock()
+			if tc := b.tasks[c.Labels[LabelTask]]; tc != nil && tc.egressToken == "" {
+				tc.egressToken = token
+				tc.workerEgressToken = token
+			}
+			b.mu.Unlock()
+		}
+	}
 	for _, id := range proxies {
 		if err := b.removeContainer(ctx, id); err != nil {
 			log.Printf("[runner] recover: %v", err)
 		}
 	}
 	return n, nil
+}
+
+// containerEnvValue reads one environment entry of a container by
+// inspect; "" when absent or unreadable. Never logged by callers: the
+// egress token is read this way on recovery.
+func (b *DockerBackend) containerEnvValue(ctx context.Context, id, name string) string {
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/json", nil)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var info struct {
+		Config struct{ Env []string }
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info) != nil {
+		return ""
+	}
+	for _, kv := range info.Config.Env {
+		if v, ok := strings.CutPrefix(kv, name+"="); ok {
+			return v
+		}
+	}
+	return ""
 }
 
 func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal bool, taskID string) error {
@@ -1194,6 +1244,13 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.captureToken = capture.token
 	}
 	tc.upstreamProxy = upstream
+	if tc.egressToken == "" {
+		token, err := newEgressToken()
+		if err != nil {
+			return nil, err
+		}
+		tc.egressToken = token
+	}
 	// Capture off keeps the fingerprint of before, so the proxy of a task
 	// that never turns capture on is not recreated. A new capture token (the
 	// panel restarted) recreates a chained proxy, which holds the old one.
@@ -1202,8 +1259,18 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 	// the global proxy recreates the task proxy, and credentials never land
 	// in the stored hash.
 	sh += upstreamFingerprintPart(tc.upstreamProxy)
+	sh += egressTokenFingerprintPart(tc.egressToken)
 	if tc.capture {
 		sh += "|capture=" + b.cfg.CaptureUpstream + "|" + b.cfg.CaptureNet + "|" + tc.captureToken
+	}
+	// A worker whose proxy URLs do not carry the current token (recovered
+	// from before a runner restart, or a rotation) would be refused by
+	// the proxy: replace it.
+	if tc.workerID != "" && tc.workerEgressToken != tc.egressToken {
+		if err := b.removeContainer(ctx, tc.workerID); err != nil {
+			return nil, err
+		}
+		tc.workerID = ""
 	}
 	// A worker without the capture CA mount (created before the runner had a
 	// capture upstream) cannot trust the recording CA: replace it.
@@ -1292,6 +1359,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 			fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
 			"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
 			"ARTEX_NEVER_CIDRS=" + never,
+			EnvEgressToken + "=" + tc.egressToken,
 		}
 		if tc.upstreamProxy != "" {
 			proxyEnv = append(proxyEnv, EnvUpstreamProxy+"="+tc.upstreamProxy)
@@ -1375,8 +1443,8 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		if err := b.removeContainer(ctx, workerName); err != nil {
 			log.Printf("[runner] remove stale worker %s before create: %v", workerName, err)
 		}
-		proxyURL := fmt.Sprintf("http://%s:%d", proxyName, DefaultProxyPort)
-		socksURL := fmt.Sprintf("socks5h://%s:%d", proxyName, DefaultSocksPort)
+		proxyURL := fmt.Sprintf("http://%s%s:%d", proxyAuthUserinfo(tc.egressToken), proxyName, DefaultProxyPort)
+		socksURL := fmt.Sprintf("socks5h://%s%s:%d", proxyAuthUserinfo(tc.egressToken), proxyName, DefaultSocksPort)
 		workerSpec := map[string]any{
 			"Image":      b.cfg.WorkerImage,
 			"Cmd":        []string{"/usr/local/bin/artex-exec-wrap", "--init"},
@@ -1458,6 +1526,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 			return nil, err
 		}
 		tc.workerID = wid
+		tc.workerEgressToken = tc.egressToken
 		tc.workerCapture = withCapture
 	}
 

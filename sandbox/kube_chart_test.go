@@ -253,7 +253,7 @@ func checkChartPolicy(t *testing.T, helm, serviceHost string, values []string) {
 	}
 	workerEnv(env(worker))
 	var names, vals []string
-	for _, kv := range workerBaseEnv("fd00:10:43::a") {
+	for _, kv := range workerBaseEnv("fd00:10:43::a", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") {
 		names, vals = append(names, kv[0]), append(vals, kv[1])
 	}
 	workerEnv(names, vals)

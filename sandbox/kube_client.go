@@ -204,7 +204,15 @@ type kubeObjectMeta struct {
 
 type kubePod struct {
 	Metadata kubeObjectMeta `json:"metadata"`
-	Status   struct {
+	Spec     struct {
+		Containers []struct {
+			Env []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"env"`
+		} `json:"containers"`
+	} `json:"spec"`
+	Status struct {
 		Phase             string `json:"phase"`
 		ContainerStatuses []struct {
 			Ready bool `json:"ready"`
