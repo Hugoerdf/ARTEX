@@ -106,6 +106,10 @@ type kubeTask struct {
 	proxyPod  string
 	proxyUID  string
 	proxyIP   string // ClusterIP of the per-task proxy Service
+	// egressToken is the per-task egress proxy token; workerToken is the
+	// token the current worker pod's proxy URLs carry.
+	egressToken string
+	workerToken string
 	// verified is set once this process has applied the task's policies and
 	// probed its network; adopted tasks (Recover) are re-checked on first use.
 	verified bool
@@ -475,6 +479,18 @@ func (b *KubernetesBackend) Recover(ctx context.Context) (int, error) {
 		case ComponentProxy:
 			kt.proxyPod, kt.proxyUID = p.Metadata.Name, p.Metadata.UID
 			kt.scopeHash = p.Metadata.Annotations[AnnotationScope]
+			// Adopt the token the proxy pod already holds (and the worker
+			// pod's URLs carry), so recovery keeps both pods. A pod from
+			// before tokens existed has none: ensureTask then mints one
+			// and the fingerprint mismatch replaces both.
+			for _, c := range p.Spec.Containers {
+				for _, e := range c.Env {
+					if e.Name == EnvEgressToken && e.Value != "" {
+						kt.egressToken = e.Value
+						kt.workerToken = e.Value
+					}
+				}
+			}
 		}
 	}
 	return len(b.tasks), nil
@@ -587,6 +603,7 @@ func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains,
 		map[string]any{"name": "ARTEX_EGRESS_LOG_PATH", "value": "/audit/egress.jsonl"},
 		map[string]any{"name": "ARTEX_NEVER_CIDRS", "value": b.neverList()},
 		map[string]any{"name": "ARTEX_DENY_RULES", "value": denyJSON},
+		map[string]any{"name": EnvEgressToken, "value": kt.egressToken},
 	}
 	if upstream != "" {
 		// The operator's global proxy lives on the proxy pod only, never the
@@ -628,9 +645,9 @@ func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains,
 
 // workerBaseEnv is the environment every worker command runs with, matching the
 // DockerBackend worker container.
-func workerBaseEnv(proxyIP string) [][2]string {
-	proxyURL := "http://" + net.JoinHostPort(proxyIP, strconv.Itoa(DefaultProxyPort))
-	socksURL := "socks5h://" + net.JoinHostPort(proxyIP, strconv.Itoa(DefaultSocksPort))
+func workerBaseEnv(proxyIP, token string) [][2]string {
+	proxyURL := "http://" + proxyAuthUserinfo(token) + net.JoinHostPort(proxyIP, strconv.Itoa(DefaultProxyPort))
+	socksURL := "socks5h://" + proxyAuthUserinfo(token) + net.JoinHostPort(proxyIP, strconv.Itoa(DefaultSocksPort))
 	return [][2]string{
 		{"PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
 		{"HOME", "/home/exec"}, {"LANG", "C.UTF-8"}, {"TERM", "xterm"},
@@ -643,7 +660,7 @@ func workerBaseEnv(proxyIP string) [][2]string {
 func (b *KubernetesBackend) workerPodObj(name string, kt *kubeTask) map[string]any {
 	_, ctrSec := b.podSecurity()
 	env := []any{}
-	for _, kv := range workerBaseEnv(kt.proxyIP) {
+	for _, kv := range workerBaseEnv(kt.proxyIP, kt.egressToken) {
 		env = append(env, map[string]any{"name": kv[0], "value": kv[1]})
 	}
 	spec := b.basePodSpec()
@@ -1050,7 +1067,14 @@ func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scope
 		cp := *cur
 		kt = &cp
 	}
-	sh := sha256Hex(scopeFingerprint(scopeDomains, scopeCIDRs, denyRules) + upstreamFingerprintPart(upstream))
+	if kt.egressToken == "" {
+		token, err := newEgressToken()
+		if err != nil {
+			return nil, err
+		}
+		kt.egressToken = token
+	}
+	sh := sha256Hex(scopeFingerprint(scopeDomains, scopeCIDRs, denyRules) + upstreamFingerprintPart(upstream) + egressTokenFingerprintPart(kt.egressToken))
 	proxyOK, err := b.podAlive(ctx, kt.proxyPod, kt.proxyUID)
 	workerOK := false
 	if err == nil {
@@ -1066,7 +1090,10 @@ func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scope
 	// A scope change replaces both pods, so the probes run in a worker no command
 	// has touched (a hostile process in a used worker could fake them).
 	keep := kt.scopeHash == sh
-	if err := b.setupTask(ctx, kt, sh, keep && proxyOK, keep && workerOK, scopeDomains, scopeCIDRs, denyRules, upstream); err != nil {
+	// A worker pod whose proxy URLs lack the current token (recovered
+	// task) would be refused by the proxy: replace it even on a keep.
+	keepWorker := keep && workerOK && kt.workerToken == kt.egressToken
+	if err := b.setupTask(ctx, kt, sh, keep && proxyOK, keepWorker, scopeDomains, scopeCIDRs, denyRules, upstream); err != nil {
 		// Leave nothing half-built behind, even when ctx was cancelled.
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
@@ -1153,6 +1180,7 @@ func (b *KubernetesBackend) setupTask(ctx context.Context, kt *kubeTask, sh stri
 			return fmt.Errorf("create worker pod: %w", err)
 		}
 		kt.workerPod, kt.workerUID = n, created.Metadata.UID
+		kt.workerToken = kt.egressToken
 	}
 	if err := b.waitPodReady(ctx, kt.proxyPod); err != nil {
 		return err
@@ -1230,7 +1258,7 @@ esac; done; echo ` + kubeProbeBlocked
 // if a reserved name ever got past ValidateEnv. Env names are validated by
 // ValidateEnv (no '='), workdir by ValidateExecRequest (inside /workspace), and
 // nothing passes through a shell.
-func kubeExecArgv(req ExecRequest, proxyIP string) []string {
+func kubeExecArgv(req ExecRequest, proxyIP, token string) []string {
 	envList := make([]string, 0, len(req.Env))
 	for k, v := range req.Env {
 		envList = append(envList, k+"="+v)
@@ -1241,7 +1269,7 @@ func kubeExecArgv(req ExecRequest, proxyIP string) []string {
 		workdir = "/workspace"
 	}
 	out := append([]string{"/usr/bin/env", "-i", "-C", workdir}, envList...)
-	for _, kv := range workerBaseEnv(proxyIP) {
+	for _, kv := range workerBaseEnv(proxyIP, token) {
 		out = append(out, kv[0]+"="+kv[1])
 	}
 	out = append(out, "/usr/local/bin/artex-exec-wrap", strconv.Itoa(req.TimeoutMS), "--")
@@ -1266,7 +1294,7 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 	execCtx, cancel := context.WithTimeout(ctx, timeout+12*time.Second)
 	defer cancel()
 	execStart := time.Now()
-	stdout, stderr, truncated, code, err := b.podExec(execCtx, kt.workerPod, kubeExecArgv(req, kt.proxyIP), MaxOutputBytes)
+	stdout, stderr, truncated, code, err := b.podExec(execCtx, kt.workerPod, kubeExecArgv(req, kt.proxyIP, kt.egressToken), MaxOutputBytes)
 	if err != nil {
 		// The command may still run (cancelled, stream broken, read limit hit).
 		return ExecResponse{}, errors.Join(err, b.killWorker(context.WithoutCancel(ctx), taskID, kt.workerUID))

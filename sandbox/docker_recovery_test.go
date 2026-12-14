@@ -31,6 +31,8 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 			_, _ = w.Write([]byte("{}"))
 		case "GET /networks":
 			_, _ = w.Write([]byte(`[{"Name":"egress-net","Driver":"bridge","IPAM":{"Config":[{"Subnet":"172.18.0.0/16"}]}}]`))
+		case "GET /containers/old-proxy/json":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Config": map[string]any{"Env": []string{EnvEgressToken + "=recovered-token"}}})
 		case "DELETE /containers/old-proxy":
 			oldProxyRemoved.Store(true)
 			w.WriteHeader(http.StatusNoContent)

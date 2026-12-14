@@ -84,12 +84,14 @@ func seedMCP(t *testing.T, b *DockerBackend) *taskContainers {
 	b.cfg.MCPProfiles = map[string]MCPProfile{"fixture": p}
 	raw, _ := json.Marshal(p)
 	tc := seedTask(b, "t1", "worker-1", "proxy-1", "artex-task-t1")
-	tc.scopeHash = scopeFingerprint(nil, nil, nil)
+	tc.scopeHash = scopeFingerprint(nil, nil, nil) + egressTokenFingerprintPart("seed-token")
 	tc.mcps = map[string]*mcpContainer{"fixture": {id: "mcp-1", fingerprint: fmtMCPHash(raw)}}
 	return tc
 }
 
-func fmtMCPHash(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)) }
+func fmtMCPHash(raw []byte) string {
+	return fmt.Sprintf("%x", sha256.Sum256(append(raw, egressTokenFingerprintPart("seed-token")...)))
+}
 
 func TestMCPResetRemovesOnlyMCP(t *testing.T) {
 	f := &fakeDocker{execStream: mcpFrame(t, MCPResponse{Error: "child failed", Reset: true})}

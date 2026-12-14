@@ -70,6 +70,15 @@ func main() {
 		log.Printf("[egress-proxy] task=%s upstream proxy set (%s)", taskID, policy.UpstreamProxy.Scheme)
 	}
 	proxy := sandbox.NewEgressProxy(policy)
+	// Per-task auth token from the runner. Without one the proxy would
+	// serve anyone who can reach it (and the capture direct leg would
+	// bypass recording), so refuse to start; the only opt-out is the
+	// explicit dev/test flag. The token is never logged.
+	egressToken := strings.TrimSpace(os.Getenv(sandbox.EnvEgressToken))
+	if egressToken == "" && os.Getenv(sandbox.EnvEgressAllowNoAuth) != "1" {
+		log.Fatalf("[egress-proxy] %s is not set (set %s=1 only for dev/tests)", sandbox.EnvEgressToken, sandbox.EnvEgressAllowNoAuth)
+	}
+	proxy.AuthToken = egressToken
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -85,8 +94,9 @@ func main() {
 		if token == "" {
 			log.Fatalf("[egress-proxy] %s is set without %s", sandbox.EnvCaptureUpstream, sandbox.EnvCaptureToken)
 		}
-		proxy.Capture = &sandbox.CaptureChain{Upstream: upstream, DirectPort: directPort, Token: token, TaskID: taskID}
+		proxy.Capture = &sandbox.CaptureChain{Upstream: upstream, DirectPort: directPort, Token: token, TaskID: taskID, EgressToken: egressToken}
 		direct := sandbox.NewEgressProxy(policy)
+		direct.AuthToken = egressToken
 		direct.LogPrefix = "capture-"
 		directAddr := fmt.Sprintf(":%d", directPort)
 		go func() {

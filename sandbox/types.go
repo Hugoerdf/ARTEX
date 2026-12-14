@@ -61,6 +61,19 @@ const (
 	// (ExecRequest.UpstreamProxy) to a task's egress proxy container. It is
 	// set on the proxy only, never on the worker (#907).
 	EnvUpstreamProxy = "ARTEX_UPSTREAM_PROXY"
+	// EnvEgressToken carries the per-task egress proxy token the runner
+	// generates: the proxy requires it (HTTP Proxy-Authorization Basic and
+	// SOCKS5 user/pass, user EgressProxyUser) and the worker/MCP proxy URLs
+	// carry it as userinfo. The capture direct leg requires the same token,
+	// presented by the recording proxy from the capture marker.
+	EnvEgressToken = "ARTEX_EGRESS_TOKEN"
+	// EnvEgressAllowNoAuth is the explicit dev/test opt-out: the egress
+	// proxy binary refuses to start without EnvEgressToken unless this is
+	// "1". In-process proxies with an empty AuthToken stay unauthenticated
+	// for tests.
+	EnvEgressAllowNoAuth = "ARTEX_EGRESS_ALLOW_NO_AUTH"
+	// EgressProxyUser is the proxy-auth user paired with the task token.
+	EgressProxyUser = "artex"
 	// CaptureMarkerUser is the Proxy-Authorization user the egress proxy sends
 	// to the recording proxy; the password is "<direct leg port>:<token>".
 	CaptureMarkerUser = "artex-capture"

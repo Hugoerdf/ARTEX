@@ -104,6 +104,9 @@ func TestCaptureDirectLeg(t *testing.T) {
 	if got, _ := tr.captureDirectLeg(basic("artex-capture:3129:tok"), "[::ffff:172.30.0.7]:40000"); got == nil || got.String() != "http://172.30.0.7:3129" {
 		t.Fatalf("marker from the mapped form of 172.30.0.7: %v, want its direct leg", got)
 	}
+	if got, task := tr.captureDirectLeg(basic("artex-capture:3129:tok:42:egress-tok"), peer); got == nil || got.String() != "http://artex:egress-tok@172.30.0.7:3129" || task != "42" {
+		t.Fatalf("marker with egress token = %v %q", got, task)
+	}
 	if got, task := tr.captureDirectLeg(basic("artex-capture:3129:tok:42"), peer); got == nil || task != "42" {
 		t.Fatalf("attributed marker: %v task=%q, want the leg and task 42", got, task)
 	}

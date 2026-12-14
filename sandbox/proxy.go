@@ -3,6 +3,8 @@ package sandbox
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -26,6 +28,12 @@ type EgressProxy struct {
 	// allows through the traffic recording proxy instead of dialling the target
 	// (see CaptureChain). SOCKS5 is never chained.
 	Capture *CaptureChain
+	// AuthToken, when set, is required of every client: HTTP
+	// Proxy-Authorization Basic (EgressProxyUser:token) and SOCKS5
+	// username/password. Empty means no authentication, which only
+	// in-process tests/dev use; the egress proxy binary refuses to start
+	// without a token unless explicitly opted out.
+	AuthToken string
 	// LogPrefix is put before the protocol of every audit entry; the direct
 	// leg of a chained proxy logs "capture-https-connect" and "capture-http".
 	LogPrefix  string
@@ -52,6 +60,12 @@ type CaptureChain struct {
 	// TaskID, when valid, rides in the marker as a fourth field and lets the
 	// recording proxy attribute the exchanges to this task.
 	TaskID string
+	// EgressToken is this proxy's per-task auth token. It rides in the
+	// marker as a fifth field so the recording proxy can present it to
+	// the direct leg, which requires the same token as any other client:
+	// without it the direct leg would be an unauthenticated bypass of
+	// capture for anything that can reach it.
+	EgressToken string
 	// Dial opens the connection to Upstream; nil uses a net.Dialer.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
@@ -69,10 +83,48 @@ func (c *CaptureChain) dial(ctx context.Context, _, _ string) (net.Conn, error) 
 // token is what authenticates the chain.
 func (c *CaptureChain) markerPassword() string {
 	p := strconv.Itoa(c.DirectPort) + ":" + c.Token
-	if id := strings.TrimSpace(c.TaskID); isValidTaskID(id) {
+	id := strings.TrimSpace(c.TaskID)
+	if !isValidTaskID(id) {
+		id = ""
+	}
+	if id != "" || c.EgressToken != "" {
 		p += ":" + id
 	}
+	if c.EgressToken != "" {
+		p += ":" + c.EgressToken
+	}
 	return p
+}
+
+// validEgressCredentials compares user/pass against the task token in
+// constant time (hashes first, so length leaks nothing).
+func validEgressCredentials(user, pass, token string) bool {
+	got := sha256.Sum256([]byte(user + "\x00" + pass))
+	want := sha256.Sum256([]byte(EgressProxyUser + "\x00" + token))
+	return subtle.ConstantTimeCompare(got[:], want[:]) == 1
+}
+
+// authorized reports whether r carries this proxy's token. The token is
+// never logged, here or by callers.
+func (p *EgressProxy) authorized(r *http.Request) bool {
+	if p.AuthToken == "" {
+		return true
+	}
+	user, pass, ok := parseBasicProxyAuth(r.Header.Get("Proxy-Authorization"))
+	return ok && validEgressCredentials(user, pass, p.AuthToken)
+}
+
+func parseBasicProxyAuth(v string) (string, string, bool) {
+	scheme, enc, ok := strings.Cut(strings.TrimSpace(v), " ")
+	if !ok || !strings.EqualFold(scheme, "Basic") {
+		return "", "", false
+	}
+	dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(enc))
+	if err != nil {
+		return "", "", false
+	}
+	user, pass, found := strings.Cut(string(dec), ":")
+	return user, pass, found
 }
 
 // proxyURL is the recording proxy with the marker as its userinfo, which
@@ -139,6 +191,11 @@ func NewEgressProxy(policy *EgressPolicy) *EgressProxy {
 
 // ServeHTTP handles both HTTP CONNECT tunnels and plain HTTP proxy requests.
 func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !p.authorized(r) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="artex-egress"`)
+		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
+		return
+	}
 	if r.Method == http.MethodConnect {
 		p.handleConnect(w, r)
 		return
@@ -299,8 +356,25 @@ func (p *EgressProxy) handleSOCKS5Conn(ctx context.Context, c net.Conn) {
 	if _, err := io.ReadFull(br, methods); err != nil {
 		return
 	}
-	// Select NO AUTHENTICATION REQUIRED (0x00)
-	if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+	if p.AuthToken != "" {
+		// Require username/password (0x02, RFC 1929); NO AUTH is refused.
+		offered := false
+		for _, m := range methods {
+			if m == 0x02 {
+				offered = true
+			}
+		}
+		if !offered {
+			_, _ = c.Write([]byte{0x05, 0xff})
+			return
+		}
+		if _, err := c.Write([]byte{0x05, 0x02}); err != nil {
+			return
+		}
+		if !p.socksAuth(br, c) {
+			return
+		}
+	} else if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
 		return
 	}
 
@@ -360,6 +434,35 @@ func (p *EgressProxy) handleSOCKS5Conn(ctx context.Context, c net.Conn) {
 	_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 	n := relayBidirectional(c, br, up)
 	p.Policy.logDecision(host, port, addr.String(), p.proto("socks5"), "allow", n)
+}
+
+// socksAuth runs the RFC 1929 username/password subnegotiation against
+// the task token, answering failure (0x01) without revealing which part
+// was wrong.
+func (p *EgressProxy) socksAuth(br *bufio.Reader, c net.Conn) bool {
+	ver, err := br.ReadByte()
+	if err != nil || ver != 0x01 {
+		return false
+	}
+	readField := func() (string, bool) {
+		n, err := br.ReadByte()
+		if err != nil {
+			return "", false
+		}
+		buf := make([]byte, int(n))
+		if _, err := io.ReadFull(br, buf); err != nil {
+			return "", false
+		}
+		return string(buf), true
+	}
+	user, ok1 := readField()
+	pass, ok2 := readField()
+	if !ok1 || !ok2 || !validEgressCredentials(user, pass, p.AuthToken) {
+		_, _ = c.Write([]byte{0x01, 0x01})
+		return false
+	}
+	_, err = c.Write([]byte{0x01, 0x00})
+	return err == nil
 }
 
 func relayBidirectional(client net.Conn, clientBuf io.Reader, upstream net.Conn) int64 {

@@ -126,7 +126,8 @@ func (t *Traffic) captureDirectLeg(proxyAuthorization, peer string) (*url.URL, s
 		return nil, ""
 	}
 	portStr, rest, _ := strings.Cut(pass, ":")
-	token, taskID, _ := strings.Cut(rest, ":")
+	token, rest, _ := strings.Cut(rest, ":")
+	taskID, egressToken, _ := strings.Cut(rest, ":")
 	if t.captureToken == "" || subtle.ConstantTimeCompare([]byte(token), []byte(t.captureToken)) != 1 {
 		return nil, ""
 	}
@@ -141,7 +142,13 @@ func (t *Traffic) captureDirectLeg(proxyAuthorization, peer string) (*url.URL, s
 	if taskID != "" && !validCaptureTaskID(taskID) {
 		taskID = ""
 	}
-	return &url.URL{Scheme: "http", Host: net.JoinHostPort(ap.Addr().Unmap().String(), strconv.Itoa(port))}, taskID
+	leg := &url.URL{Scheme: "http", Host: net.JoinHostPort(ap.Addr().Unmap().String(), strconv.Itoa(port))}
+	if egressToken != "" {
+		// The direct leg requires the task's egress token like any other
+		// client; the marker carried it from the egress proxy.
+		leg.User = url.UserPassword("artex", egressToken)
+	}
+	return leg, taskID
 }
 
 // validCaptureTaskID mirrors sandbox.ValidateTaskID without importing the

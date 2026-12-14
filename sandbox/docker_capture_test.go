@@ -204,7 +204,7 @@ func TestDockerCaptureChainsProxyAndMountsCA(t *testing.T) {
 	if len(workers) != 1 {
 		t.Fatalf("capture off recreated the worker: %d creates", len(workers))
 	}
-	if got, want := b.tasks["t1"].scopeHash, scopeFingerprint([]string{"allowed.example"}, nil, nil); got != want {
+	if got, want := b.tasks["t1"].scopeHash, scopeFingerprint([]string{"allowed.example"}, nil, nil)+egressTokenFingerprintPart(b.tasks["t1"].egressToken); got != want {
 		t.Fatalf("capture-off fingerprint %q, want the pre-capture %q", got, want)
 	}
 }
@@ -227,7 +227,7 @@ func TestDockerCaptureWithoutUpstreamUnchanged(t *testing.T) {
 	if len(workers) != 1 || len(workers[0].Binds) != 1 || workers[0].Labels[labelCaptureCA] != "" {
 		t.Fatalf("worker = %+v, want only the workspace bind", workers)
 	}
-	if b.tasks["t2"].scopeHash != scopeFingerprint(nil, nil, nil) {
+	if b.tasks["t2"].scopeHash != scopeFingerprint(nil, nil, nil)+egressTokenFingerprintPart(b.tasks["t2"].egressToken) {
 		t.Fatal("fingerprint changed without a capture upstream")
 	}
 }

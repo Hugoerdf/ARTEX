@@ -44,7 +44,7 @@ func TestMCPRouteKeepsTheTaskDenyRules(t *testing.T) {
 	if got := f.denyEnvs(); !slices.Equal(got, []string{string(wantEnv)}) {
 		t.Fatalf("after the MCP request the task's proxies were created with block rules %q, want the one proxy with %q", got, wantEnv)
 	}
-	if got, want := b.tasks["t1"].scopeHash, scopeFingerprint([]string{"example.com"}, nil, rules); got != want {
+	if got, want := b.tasks["t1"].scopeHash, scopeFingerprint([]string{"example.com"}, nil, rules)+egressTokenFingerprintPart(b.tasks["t1"].egressToken); got != want {
 		t.Fatalf("task policy fingerprint after the MCP request = %q, want %q", got, want)
 	}
 
