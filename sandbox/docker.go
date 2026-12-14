@@ -1589,7 +1589,7 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 		raw, _ := io.ReadAll(io.LimitReader(startResp.Body, 4096))
 		return ExecResponse{}, errors.Join(fmt.Errorf("start exec: HTTP %d: %s", startResp.StatusCode, string(raw)), cleanup(ctx))
 	}
-	if ct := startResp.Header.Get("Content-Type"); ct != "" && !strings.HasPrefix(ct, "application/vnd.docker.raw-stream") {
+	if ct := startResp.Header.Get("Content-Type"); ct != "" && !strings.HasPrefix(ct, "application/vnd.docker.raw-stream") && !strings.HasPrefix(ct, "application/octet-stream") {
 		return ExecResponse{}, errors.Join(fmt.Errorf("start exec: unexpected content type %q", ct), cleanup(ctx))
 	}
 
