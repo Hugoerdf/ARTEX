@@ -120,13 +120,13 @@ func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 
 // DockerBackend implements Backend using Docker Engine's Unix socket REST API.
 type DockerBackend struct {
-	cfg            DockerConfig
-	http           *http.Client
+	cfg  DockerConfig
+	http *http.Client
 	// stream is a dedicated client for hijacked raw-stream endpoints
 	// (exec start): keep-alives are disabled so a connection carrying
 	// worker output frames can never return to the shared pool and
 	// contaminate the next daemon response (#1191).
-	stream *http.Client
+	stream         *http.Client
 	mu             sync.Mutex
 	tasks          map[string]*taskContainers
 	runtimeChecked bool
