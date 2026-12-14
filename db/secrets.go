@@ -98,7 +98,9 @@ var (
 	colHookSource      = secretColumn{"traffic_tamper_hooks", "source", false, ""}
 	colHookVerMatchers = secretColumn{"traffic_tamper_hook_versions", "matchers", true, ""}
 	colHookVerSource   = secretColumn{"traffic_tamper_hook_versions", "source", false, ""}
-	secretColumns      = append([]secretColumn{colLLMKey, colLLMProxy, colLLMHeaders, colMCPEnv, colCredPass, colNotifConfig, colChatBridgeConfig, colToolExec, colEvReqHead, colEvRespHead, colRewriteMatchers, colRewriteActions, colHookMatchers, colHookSource, colHookVerMatchers, colHookVerSource, colProxyPoolAddress}, secretSettingColumns()...)
+	// Discovered credentials on a service asset: a JSON array, sealed whole.
+	colAssetAuth  = secretColumn{"assets", "auth", true, ""}
+	secretColumns = append([]secretColumn{colLLMKey, colLLMProxy, colLLMHeaders, colMCPEnv, colCredPass, colNotifConfig, colChatBridgeConfig, colToolExec, colEvReqHead, colEvRespHead, colRewriteMatchers, colRewriteActions, colHookMatchers, colHookSource, colHookVerMatchers, colHookVerSource, colProxyPoolAddress, colAssetAuth}, secretSettingColumns()...)
 )
 
 // secretSettingKeys are the settings stored encrypted, AAD "settings.<key>".
@@ -231,6 +233,9 @@ func (b *secretBox) seal(c secretColumn, v string) (string, error) {
 	}
 	if parsed == nil || (isObject && len(m) == 0) {
 		return v, nil // {} or null: nothing to hide
+	}
+	if arr, isArray := parsed.([]any); isArray && len(arr) == 0 {
+		return v, nil // []: nothing to hide (assets.auth default)
 	}
 	canon, err := json.Marshal(parsed)
 	if err != nil {

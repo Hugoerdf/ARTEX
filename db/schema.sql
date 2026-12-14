@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS assets (
     content_length  BIGINT,
     page_title      TEXT,
     technologies    TEXT[]  NOT NULL DEFAULT '{}',
-    auth            JSONB[] NOT NULL DEFAULT '{}',
+    auth            JSONB   NOT NULL DEFAULT '[]',
     method          TEXT,
     params          JSONB[] NOT NULL DEFAULT '{}',
     extra           JSONB   NOT NULL DEFAULT '{}',
