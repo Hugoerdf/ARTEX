@@ -424,10 +424,10 @@ func TestKubeExecRevalidatesAndIPv6Proxy(t *testing.T) {
 	})
 	t.Run("IPv6 proxy", func(t *testing.T) {
 		env := map[string]string{}
-		for _, kv := range workerBaseEnv("fd00::1", "") {
+		for _, kv := range workerBaseEnv("fd00::1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") {
 			env[kv[0]] = kv[1]
 		}
-		if env["HTTP_PROXY"] != "http://[fd00::1]:3128" || env["ALL_PROXY"] != "socks5h://[fd00::1]:1080" {
+		if env["HTTP_PROXY"] != "http://artex:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef@[fd00::1]:3128" || env["ALL_PROXY"] != "socks5h://artex:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef@[fd00::1]:1080" {
 			t.Errorf("IPv6 proxy env = %v", env)
 		}
 	})
