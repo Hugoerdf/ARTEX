@@ -931,13 +931,20 @@ CVE and GHSA review workflow.
 
 ### Backups
 
-`scripts/backup.sh` dumps the Postgres database (and optionally the data directory) with
-timestamped output and rotation:
+`scripts/backup.sh` dumps the Postgres database, always archives `keys/`
+alongside it (a dump without `keys/secret.key` cannot restore the encrypted
+secrets), and optionally archives the data directory, with timestamped
+output, rotation and mode-`0600` artifacts:
 
 ```bash
-scripts/backup.sh --with-data          # db dump + host data/ archive, keep 14
-scripts/backup.sh --keep 7             # db only, keep 7
+scripts/backup.sh --with-data          # db dump + keys/ + host data/ archive, keep 14
+scripts/backup.sh --keep 7             # db + keys/, keep 7
 ```
+
+If the dump contains encrypted secrets but neither `keys/secret.key` nor
+`ARTEX_SECRET_KEY` is available, the script fails instead of reporting a
+successful, unrestorable backup. With `ARTEX_SECRET_KEY` set, back that value
+up separately; the script never writes it into the archive.
 
 > **With `docker-compose.desktop.yml` (named volumes):** `--with-data` archives the host `./data`
 > directory, not the Docker-managed `data` volume. Back up the named volume directly via
@@ -960,8 +967,8 @@ the chat bot token,
 Brave/Tavily search keys, web search and global proxies, the execution spec of custom tools, the
 capture-proxy rewrite rules) are
 encrypted in the database with the key in `keys/secret.key` (generated at first start, mode 0600,
-next to `jwt.key`). **A database backup without that key cannot restore those secrets**: back up
-`keys/` with the dump, separately. Deployments without a persistent disk set
+next to `jwt.key`). **A database backup without that key cannot restore those secrets**: `scripts/backup.sh`
+archives `keys/` with every dump; restore it before starting ARTEX against a restored dump. Deployments without a persistent disk set
 `ARTEX_SECRET_KEY` (32 bytes, base64 or hex, e.g. `openssl rand -base64 32`). ARTEX refuses to start
 when the database holds encrypted secrets and no key is available.
 
