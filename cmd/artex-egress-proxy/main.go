@@ -60,6 +60,15 @@ func main() {
 	if err := policy.SetDeny(deny); err != nil {
 		log.Fatalf("[egress-proxy] invalid deny policy: %v", err)
 	}
+	// The operator's global proxy (#907): an invalid one refuses to start,
+	// like invalid scope/deny — starting direct would silently bypass it.
+	// The value itself is never logged: it may carry credentials.
+	if raw := strings.TrimSpace(os.Getenv(sandbox.EnvUpstreamProxy)); raw != "" {
+		if err := policy.SetUpstreamProxy(raw); err != nil {
+			log.Fatalf("[egress-proxy] invalid %s: %v", sandbox.EnvUpstreamProxy, err)
+		}
+		log.Printf("[egress-proxy] task=%s upstream proxy set (%s)", taskID, policy.UpstreamProxy.Scheme)
+	}
 	proxy := sandbox.NewEgressProxy(policy)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

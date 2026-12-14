@@ -566,7 +566,7 @@ func (b *KubernetesBackend) basePodSpec() map[string]any {
 
 func (b *KubernetesBackend) neverList() string { return joinPrefixes(b.never) }
 
-func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) (map[string]any, error) {
+func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, upstream string) (map[string]any, error) {
 	raw, err := json.Marshal(denyRules)
 	if err != nil {
 		// Never fall back to an empty list: that widens egress by starting the
@@ -578,20 +578,26 @@ func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains,
 	spec := b.basePodSpec()
 	// ndots 1: scope names are looked up as given, not first as *.svc.cluster.local.
 	spec["dnsConfig"] = map[string]any{"options": []any{map[string]any{"name": "ndots", "value": "1"}}}
+	proxyEnv := []any{
+		map[string]any{"name": "ARTEX_TASK_ID", "value": kt.taskID},
+		map[string]any{"name": "ARTEX_SCOPE_DOMAINS", "value": strings.Join(scopeDomains, ",")},
+		map[string]any{"name": "ARTEX_SCOPE_CIDRS", "value": strings.Join(scopeCIDRs, ",")},
+		map[string]any{"name": "ARTEX_PROXY_PORT", "value": strconv.Itoa(DefaultProxyPort)},
+		map[string]any{"name": "ARTEX_SOCKS_PORT", "value": strconv.Itoa(DefaultSocksPort)},
+		map[string]any{"name": "ARTEX_EGRESS_LOG_PATH", "value": "/audit/egress.jsonl"},
+		map[string]any{"name": "ARTEX_NEVER_CIDRS", "value": b.neverList()},
+		map[string]any{"name": "ARTEX_DENY_RULES", "value": denyJSON},
+	}
+	if upstream != "" {
+		// The operator's global proxy lives on the proxy pod only, never the
+		// worker pod (#907).
+		proxyEnv = append(proxyEnv, map[string]any{"name": EnvUpstreamProxy, "value": upstream})
+	}
 	spec["containers"] = []any{map[string]any{
 		"name":            kubeProxyName,
 		"image":           b.cfg.ProxyImage,
 		"imagePullPolicy": b.cfg.ImagePullPolicy,
-		"env": []any{
-			map[string]any{"name": "ARTEX_TASK_ID", "value": kt.taskID},
-			map[string]any{"name": "ARTEX_SCOPE_DOMAINS", "value": strings.Join(scopeDomains, ",")},
-			map[string]any{"name": "ARTEX_SCOPE_CIDRS", "value": strings.Join(scopeCIDRs, ",")},
-			map[string]any{"name": "ARTEX_PROXY_PORT", "value": strconv.Itoa(DefaultProxyPort)},
-			map[string]any{"name": "ARTEX_SOCKS_PORT", "value": strconv.Itoa(DefaultSocksPort)},
-			map[string]any{"name": "ARTEX_EGRESS_LOG_PATH", "value": "/audit/egress.jsonl"},
-			map[string]any{"name": "ARTEX_NEVER_CIDRS", "value": b.neverList()},
-			map[string]any{"name": "ARTEX_DENY_RULES", "value": denyJSON},
-		},
+		"env":             proxyEnv,
 		"ports": []any{
 			map[string]any{"name": "http-proxy", "containerPort": DefaultProxyPort, "protocol": "TCP"},
 			map[string]any{"name": "socks", "containerPort": DefaultSocksPort, "protocol": "TCP"},
@@ -1032,7 +1038,7 @@ func (b *KubernetesBackend) cleanupTask(ctx context.Context, hash string) (found
 	return found, nil
 }
 
-func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) (*kubeTask, error) {
+func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, upstream string) (*kubeTask, error) {
 	unlock, deleted := b.lockTask(taskID)
 	defer unlock()
 	if deleted {
@@ -1044,7 +1050,7 @@ func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scope
 		cp := *cur
 		kt = &cp
 	}
-	sh := sha256Hex(scopeFingerprint(scopeDomains, scopeCIDRs, denyRules))
+	sh := sha256Hex(scopeFingerprint(scopeDomains, scopeCIDRs, denyRules) + upstreamFingerprintPart(upstream))
 	proxyOK, err := b.podAlive(ctx, kt.proxyPod, kt.proxyUID)
 	workerOK := false
 	if err == nil {
@@ -1060,7 +1066,7 @@ func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scope
 	// A scope change replaces both pods, so the probes run in a worker no command
 	// has touched (a hostile process in a used worker could fake them).
 	keep := kt.scopeHash == sh
-	if err := b.setupTask(ctx, kt, sh, keep && proxyOK, keep && workerOK, scopeDomains, scopeCIDRs, denyRules); err != nil {
+	if err := b.setupTask(ctx, kt, sh, keep && proxyOK, keep && workerOK, scopeDomains, scopeCIDRs, denyRules, upstream); err != nil {
 		// Leave nothing half-built behind, even when ctx was cancelled.
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
@@ -1076,7 +1082,7 @@ func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scope
 	return kt, nil
 }
 
-func (b *KubernetesBackend) setupTask(ctx context.Context, kt *kubeTask, sh string, keepProxy, keepWorker bool, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) error {
+func (b *KubernetesBackend) setupTask(ctx context.Context, kt *kubeTask, sh string, keepProxy, keepWorker bool, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, upstream string) error {
 	b.prepareDirs(kt.taskID)
 	name := func(prefix string) string { return prefix + kt.hash }
 
@@ -1132,7 +1138,7 @@ func (b *KubernetesBackend) setupTask(ctx context.Context, kt *kubeTask, sh stri
 	if !keepProxy {
 		kt.scopeHash = sh
 		n := kubePodName("artex-p-", kt.hash, kt.proxyPod)
-		obj, err := b.proxyPodObj(n, kt, scopeDomains, scopeCIDRs, denyRules)
+		obj, err := b.proxyPodObj(n, kt, scopeDomains, scopeCIDRs, denyRules, upstream)
 		if err != nil {
 			return err
 		}
@@ -1252,7 +1258,7 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 	}
 	req.ScopeCIDRs = b.scopeForCluster(req.ScopeCIDRs)
 	start := time.Now()
-	kt, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules)
+	kt, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, req.UpstreamProxy)
 	if err != nil {
 		return ExecResponse{}, err
 	}

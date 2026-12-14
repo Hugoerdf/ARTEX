@@ -147,6 +147,10 @@ type EgressPolicy struct {
 	// Never lists prefixes denied even when a scope CIDR covers them (the
 	// Kubernetes backend passes cluster and metadata ranges here).
 	Never []netip.Prefix
+	// UpstreamProxy, when set, is the operator's global proxy: DialPinned
+	// tunnels through it after the policy decision instead of dialling the
+	// pinned address directly, and fails closed when it cannot (#907).
+	UpstreamProxy *url.URL
 
 	domainSet    map[string]struct{}
 	domainSetLen int
@@ -767,18 +771,30 @@ func (p *EgressPolicy) Check(ctx context.Context, host string, port int, protoco
 	return addr, nil
 }
 
-// DialPinned enforces the policy, pins the resolved IP, and dials directly to that IP.
+// DialPinned enforces the policy, pins the resolved IP, and dials that IP —
+// directly, or through the upstream proxy when one is set. The policy
+// decision (scope, deny, never, management networks, resolution for audit)
+// always comes first, so a refused destination never touches the upstream;
+// a set upstream that fails is an error, never a direct fallback (#907).
 func (p *EgressPolicy) DialPinned(ctx context.Context, host string, port int, protocol string) (net.Conn, netip.Addr, error) {
 	addr, err := p.Check(ctx, host, port, protocol)
 	if err != nil {
 		return nil, addr, err
 	}
-	target := net.JoinHostPort(addr.String(), strconv.Itoa(port))
 	dialFn := p.Dialer
 	if dialFn == nil {
 		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 		dialFn = d.DialContext
 	}
+	if p.UpstreamProxy != nil {
+		conn, err := p.dialUpstream(ctx, dialFn, host, addr, port)
+		if err != nil {
+			p.logDecision(host, port, addr.String(), protocol, EgressDecisionError, 0)
+			return nil, addr, fmt.Errorf("egress: %w via upstream proxy to %s: %w", ErrEgressUpstream, net.JoinHostPort(host, strconv.Itoa(port)), err)
+		}
+		return conn, addr, nil
+	}
+	target := net.JoinHostPort(addr.String(), strconv.Itoa(port))
 	conn, err := dialFn(ctx, "tcp", target)
 	if err != nil {
 		p.logDecision(host, port, addr.String(), protocol, EgressDecisionError, 0)
