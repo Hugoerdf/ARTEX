@@ -20,6 +20,7 @@ func TestSandboxCustomToolResolvesScopePerHopAndDial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	allowed.Never = nil // test target is loopback; production policies hard-deny it
 	revoked, err := sandbox.NewEgressPolicy("tool", nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)

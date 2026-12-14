@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 // Without a configured proxy, WebFetch still needs a current task grant at
@@ -32,18 +34,18 @@ func TestSandboxWebFetchWithoutProxyRequiresCurrentGrant(t *testing.T) {
 		checkDenied(t, t.Context(), "not in task scope")
 	})
 	t.Run("scope unavailable", func(t *testing.T) {
-		ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{
+		ctx := sandbox.WithoutHardDenyForTest(WithSandboxRunInfo(t.Context(), SandboxRunInfo{
 			TaskID:     "unavailable",
 			ScopeCIDRs: []string{"127.0.0.1/32"},
 			RefreshScope: func(context.Context) ([]string, []string, error) {
 				return nil, nil, errors.New("scope store offline")
 			},
-		})
+		}))
 		checkDenied(t, ctx, "NETWORK_POLICY_UNAVAILABLE")
 	})
 	t.Run("grant withdrawn before dial", func(t *testing.T) {
 		var reads atomic.Int32
-		ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{
+		ctx := sandbox.WithoutHardDenyForTest(WithSandboxRunInfo(t.Context(), SandboxRunInfo{
 			TaskID: "revoked",
 			RefreshScope: func(context.Context) ([]string, []string, error) {
 				if reads.Add(1) == 1 {
@@ -51,7 +53,7 @@ func TestSandboxWebFetchWithoutProxyRequiresCurrentGrant(t *testing.T) {
 				}
 				return nil, nil, nil
 			},
-		})
+		}))
 		checkDenied(t, ctx, "not in task scope")
 		if reads.Load() < 2 {
 			t.Fatal("the dial did not refresh the initial grant")

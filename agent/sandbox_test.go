@@ -55,10 +55,10 @@ func TestSandboxWebFetchBlocksNonScopeIP(t *testing.T) {
 	}
 
 	// Explicitly scoped to srv's IP/32: allowed.
-	ctxScoped := WithSandboxRunInfo(context.Background(), SandboxRunInfo{
+	ctxScoped := sandbox.WithoutHardDenyForTest(WithSandboxRunInfo(context.Background(), SandboxRunInfo{
 		TaskID:     "wf-allow",
 		ScopeCIDRs: []string{host + "/32"},
-	})
+	}))
 	toolsAllowed := withWebFetch(ctxScoped, nil, "", "")
 	wfAllowed := toolsAllowed[len(toolsAllowed)-1]
 	rawOK, _ := json.Marshal(map[string]any{"url": srv.URL + "/ok"})

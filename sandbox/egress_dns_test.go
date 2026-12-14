@@ -30,6 +30,7 @@ func TestEgressProxyReportsDNSFailureApartFromScopeRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pol.Never = nil // test target is a loopback port; production policies hard-deny it
 	pol.Resolver = func(_ context.Context, host string) ([]netip.Addr, error) {
 		switch host {
 		case "gone.target.test":

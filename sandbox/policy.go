@@ -209,6 +209,13 @@ func NewEgressPolicy(taskID string, domains, cidrs []string, logger *EgressLogge
 	p := &EgressPolicy{
 		TaskID: taskID,
 		Logger: logger,
+		// Base hard denies (loopback, link-local/IMDS, management networks)
+		// apply to every policy, panel tools included: a wide scope CIDR
+		// must not open what the worker proxy blocks (#1210). Backends
+		// append their own networks on top. Service-specific private
+		// endpoint allowances (ARTEX_LLM_PRIVATE_ENDPOINTS and friends)
+		// live in their own guards and never reach this policy.
+		Never: mustParsePrefixes(neverCIDRs),
 	}
 	if len(domains) > 0 {
 		p.Domains = make([]string, 0, len(domains))
@@ -525,6 +532,9 @@ func (p *EgressPolicy) current(ctx context.Context) (*EgressPolicy, error) {
 	current := *fresh
 	current.Reload = nil
 	current.Never = append(append([]netip.Prefix{}, fresh.Never...), p.Never...)
+	if hardDenyWaived(ctx) {
+		current.Never = nil
+	}
 	if p.Resolver != nil {
 		current.Resolver = p.Resolver
 	}
@@ -626,6 +636,31 @@ func WithResolver(ctx context.Context, fn func(ctx context.Context, host string)
 	return context.WithValue(ctx, resolverCtxKey{}, fn)
 }
 
+type hardDenyCtxKey struct{}
+
+// WithoutHardDenyForTest returns ctx carrying a test-only waiver of the base
+// Never hard denies, for tests whose in-scope target is a loopback server.
+// Production code does not set it; management networks stay denied regardless.
+func WithoutHardDenyForTest(ctx context.Context) context.Context {
+	return context.WithValue(ctx, hardDenyCtxKey{}, true)
+}
+
+func hardDenyWaived(ctx context.Context) bool {
+	v, _ := ctx.Value(hardDenyCtxKey{}).(bool)
+	return v
+}
+
+// waived returns p, or a copy without the base hard denies when ctx carries
+// the test waiver.
+func (p *EgressPolicy) waived(ctx context.Context) *EgressPolicy {
+	if !hardDenyWaived(ctx) || len(p.Never) == 0 {
+		return p
+	}
+	clone := *p
+	clone.Never = nil
+	return &clone
+}
+
 // ErrEgressDNS marks an in-scope host whose name did not resolve to any
 // address: the policy allowed it, but there is nothing to connect to. It is not
 // a scope refusal, and the proxy reports it as such (decision resolve_failed, HTTP
@@ -666,6 +701,7 @@ func (p *EgressPolicy) resolve(ctx context.Context, host string) ([]netip.Addr, 
 // rules, and returns the pinned IP address to dial directly (zero rebinding window).
 // On dual-stack hosts it prefers an allowed IPv4 address over IPv6.
 func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.Addr, error) {
+	p = p.waived(ctx)
 	if p.Reload != nil {
 		current, err := p.current(ctx)
 		if err != nil {
@@ -826,6 +862,7 @@ func (p *EgressPolicy) logDecision(host string, port int, ip, protocol, decision
 // pins nothing, and the connection may be made by someone else (a proxy, the
 // browser) that picks any of the answers.
 func (p *EgressPolicy) CheckURL(ctx context.Context, rawURL string) error {
+	p = p.waived(ctx)
 	if p.Reload != nil {
 		current, err := p.current(ctx)
 		if err != nil {

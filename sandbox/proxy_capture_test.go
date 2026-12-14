@@ -150,6 +150,7 @@ func captureTestPolicy(t *testing.T) (*EgressPolicy, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pol.Never = nil // test target is a loopback server; production policies hard-deny it
 	pol.Resolver = func(_ context.Context, host string) ([]netip.Addr, error) {
 		switch host {
 		case "allowed.example", "www.allowed.example":
