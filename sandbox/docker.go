@@ -197,13 +197,10 @@ func NewDockerBackend(cfg DockerConfig) *DockerBackend {
 			return d.DialContext(ctx, "unix", sock)
 		},
 	}
-	streamTr := tr.Clone()
-	streamTr.DisableKeepAlives = true
 	return &DockerBackend{
-		cfg:    cfg,
-		http:   &http.Client{Transport: tr},
-		stream: &http.Client{Transport: streamTr},
-		tasks:  map[string]*taskContainers{},
+		cfg:   cfg,
+		http:  &http.Client{Transport: tr},
+		tasks: map[string]*taskContainers{},
 	}
 }
 
@@ -249,9 +246,14 @@ func (b *DockerBackend) dockerDoStream(ctx context.Context, method, path string,
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Close = true
-	client := b.stream
-	if client == nil {
-		client = b.http
+	// Clone the shared transport per stream so its dialer/config stay in
+	// sync, but never pool the connection that carries raw frames.
+	client := b.http
+	if tr, ok := b.http.Transport.(*http.Transport); ok {
+		clone := tr.Clone()
+		clone.DisableKeepAlives = true
+		client = &http.Client{Transport: clone}
+		defer clone.CloseIdleConnections()
 	}
 	resp, err := client.Do(req)
 	if err != nil {
