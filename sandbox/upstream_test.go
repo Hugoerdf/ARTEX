@@ -118,7 +118,6 @@ func TestDialPinnedUpstreamDownFailsClosedNoDirectDial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.Never = nil // test destination is a loopback listener; production policies hard-deny it
 	if err := p.SetUpstreamProxy("http://" + downAddr); err != nil {
 		t.Fatal(err)
 	}

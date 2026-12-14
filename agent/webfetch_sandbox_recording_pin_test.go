@@ -78,7 +78,6 @@ func TestSandboxRecordingProxyUpstreamDialObeysThePolicy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pol.Never = nil // approved test address is loopback; production policies hard-deny it
 		pol.Resolver = func(context.Context, string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("127.0.0.2")}, nil
 		}
@@ -111,7 +110,6 @@ func TestSandboxRecordingProxyUpstreamDialObeysThePolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pol.Never = nil // approved test address is loopback; production policies hard-deny it
 			pol.Resolver = func(context.Context, string) ([]netip.Addr, error) {
 				return []netip.Addr{netip.MustParseAddr("127.0.0.2")}, nil
 			}

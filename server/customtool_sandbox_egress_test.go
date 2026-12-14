@@ -48,9 +48,9 @@ func canaryServer(t *testing.T, ip string, h http.HandlerFunc) (*httptest.Server
 }
 
 func sandboxCtx(domains, cidrs []string) context.Context {
-	return sandbox.WithoutHardDenyForTest(agent.WithSandboxRunInfo(context.Background(), agent.SandboxRunInfo{
+	return agent.WithSandboxRunInfo(context.Background(), agent.SandboxRunInfo{
 		TaskID: "custom-http-egress", ScopeDomains: domains, ScopeCIDRs: cidrs,
-	}))
+	})
 }
 
 func runHTTPSpec(t *testing.T, ctx context.Context, spec map[string]any) actool.Result {

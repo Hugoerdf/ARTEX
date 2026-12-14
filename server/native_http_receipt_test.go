@@ -18,7 +18,6 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -151,18 +150,18 @@ func TestNativeHTTPReceiptRequiredSandbox(t *testing.T) {
 	var activities []db.Activity
 	base := nativeReceiptTestContext("42", func(a db.Activity) { activities = append(activities, a) })
 	spec := httpExec{URL: target.URL + "/receipt", UseRecordingProxy: true}
-	allowed := sandbox.WithoutHardDenyForTest(agent.WithSandboxRunInfo(base, agent.SandboxRunInfo{
+	allowed := agent.WithSandboxRunInfo(base, agent.SandboxRunInfo{
 		TaskID: "42", ScopeCIDRs: []string{"127.0.0.1/32", "127.0.0.2/32"},
-	}))
+	})
 	runAssessmentHTTPTool(t, s, allowed, spec)
 	if hits.Load() != 1 || len(activities) != 1 ||
 		!strings.Contains(string(activities[0].Metadata), receiptDigest("sandbox-allowed")) {
 		t.Fatalf("allowed sandbox request: hits=%d activities=%+v", hits.Load(), activities)
 	}
 
-	proxyDenied := sandbox.WithoutHardDenyForTest(agent.WithSandboxRunInfo(base, agent.SandboxRunInfo{
+	proxyDenied := agent.WithSandboxRunInfo(base, agent.SandboxRunInfo{
 		TaskID: "42", ScopeCIDRs: []string{"127.0.0.2/32"},
-	}))
+	})
 	result, err := s.runHTTPTool(proxyDenied, "assessment_label_test", execJSON(t, spec), nil, nil)
 	if err != nil || !result.IsError || !strings.Contains(result.Flatten(), "egress denied") {
 		t.Fatalf("proxy denial: result=%s err=%v", result.Flatten(), err)

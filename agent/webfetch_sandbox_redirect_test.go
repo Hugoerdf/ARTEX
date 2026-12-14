@@ -54,11 +54,11 @@ func redirectProxy(t *testing.T, first, location string) (*httptest.Server, func
 // loopback proxy in scope so the sandbox dialer lets WebFetch reach it. Names
 // resolve offline.
 func sandboxRedirectCtx() context.Context {
-	ctx := sandbox.WithoutHardDenyForTest(WithSandboxRunInfo(context.Background(), SandboxRunInfo{
+	ctx := WithSandboxRunInfo(context.Background(), SandboxRunInfo{
 		TaskID:       "wf-redirect",
 		ScopeDomains: []string{"allowed.example"},
 		ScopeCIDRs:   []string{"127.0.0.1/32"},
-	}))
+	})
 	return sandbox.WithResolver(ctx, offlineResolver(map[string]string{
 		"allowed.example":     "203.0.113.10",
 		"www.allowed.example": "203.0.113.11",

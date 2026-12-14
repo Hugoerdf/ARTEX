@@ -245,7 +245,6 @@ func TestEgressPolicyAndProxyAllowDenyAndDNSPinning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	polLive.Never = nil // test target is a loopback server; production policies hard-deny it
 	polLive.Resolver = func(_ context.Context, host string) ([]netip.Addr, error) {
 		if host == "app.target.test" {
 			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
