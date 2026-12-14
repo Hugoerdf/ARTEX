@@ -436,6 +436,23 @@ func TestScanIngestNmapFilteredInconclusive(t *testing.T) {
 		}
 	})
 
+	t.Run("inconclusive_all_filtered_no_response_omits_ip_asset", func(t *testing.T) {
+		const xml = `<?xml version="1.0" encoding="UTF-8"?><nmaprun>
+<host><status state="up"/><address addr="198.51.100.14" addrtype="ipv4"/>
+<ports>
+<port protocol="tcp" portid="80"><state state="filtered" reason="no-response"/><service name="http"/></port>
+<extraports state="filtered" count="998"><extrareasons reason="no-responses" count="998"/></extraports>
+</ports></host></nmaprun>`
+		s := parseScan(t, "nmap-xml", xml)
+		checkScanFacts(t, s)
+		if len(s.Assets) != 0 {
+			t.Fatalf("all-filtered host must not record ip/service assets, got %+v", s.Assets)
+		}
+		if want := "nmap: host 198.51.100.14 scan inconclusive (0 open ports; 999 filtered: no-response)"; s.Facts[0].Summary != want {
+			t.Fatalf("summary = %q, want %q", s.Facts[0].Summary, want)
+		}
+	})
+
 	t.Run("closed_extraports_plus_one_filtered_net_unreach_is_reachable", func(t *testing.T) {
 		const xml = `<?xml version="1.0" encoding="UTF-8"?><nmaprun>
 <host><status state="up"/><address addr="198.51.100.11" addrtype="ipv4"/>
@@ -445,7 +462,7 @@ func TestScanIngestNmapFilteredInconclusive(t *testing.T) {
 </ports></host></nmaprun>`
 		s := parseScan(t, "nmap-xml", xml)
 		checkScanFacts(t, s)
-		if want := "nmap: host 198.51.100.11 has 0 open ports: "; s.Facts[0].Summary != want {
+		if want := "nmap: host 198.51.100.11 has 0 open ports: ; 1 filtered: net-unreach"; s.Facts[0].Summary != want {
 			t.Fatalf("summary = %q, want %q", s.Facts[0].Summary, want)
 		}
 		if len(s.Assets) != 1 || s.Assets[0].Type != "ip" || s.Assets[0].IP != "198.51.100.11" {
@@ -549,7 +566,7 @@ func TestScanIngestNmapFilteredInconclusive(t *testing.T) {
 </host></nmaprun>`
 		s := parseScan(t, "nmap-xml", xml)
 		checkScanFacts(t, s)
-		if want := "nmap: host 198.51.100.15 has 0 open ports: "; s.Facts[0].Summary != want {
+		if want := "nmap: host 198.51.100.15 scan inconclusive (0 open ports; 10 filtered)"; s.Facts[0].Summary != want {
 			t.Fatalf("summary = %q, want %q", s.Facts[0].Summary, want)
 		}
 		d := decodeScanDetail(t, s.Facts[0])
@@ -567,7 +584,7 @@ func TestScanIngestNmapFilteredInconclusive(t *testing.T) {
 </ports></host></nmaprun>`
 		s := parseScan(t, "nmap-xml", xml)
 		checkScanFacts(t, s)
-		if want := "nmap: host 198.51.100.16 has 1 open ports: 443/tcp"; s.Facts[0].Summary != want {
+		if want := "nmap: host 198.51.100.16 has 1 open ports: 443/tcp; 1 filtered: net-unreach"; s.Facts[0].Summary != want {
 			t.Fatalf("summary = %q, want %q", s.Facts[0].Summary, want)
 		}
 		if len(s.Assets) != 2 {
@@ -579,18 +596,18 @@ func TestScanIngestNmapFilteredInconclusive(t *testing.T) {
 		}
 	})
 
-	t.Run("udp_open_filtered_no_response_not_inconclusive", func(t *testing.T) {
+	t.Run("udp_open_filtered_no_response_inconclusive", func(t *testing.T) {
 		const xml = `<?xml version="1.0" encoding="UTF-8"?><nmaprun>
 <host><status state="up"/><address addr="198.51.100.17" addrtype="ipv4"/>
 <ports><port protocol="udp" portid="161"><state state="open|filtered" reason="no-response"/><service name="snmp"/></port></ports>
 </host></nmaprun>`
 		s := parseScan(t, "nmap-xml", xml)
 		checkScanFacts(t, s)
-		if want := "nmap: host 198.51.100.17 has 0 open ports: "; s.Facts[0].Summary != want {
+		if want := "nmap: host 198.51.100.17 scan inconclusive (0 open ports; 1 filtered: no-response)"; s.Facts[0].Summary != want {
 			t.Fatalf("summary = %q, want %q", s.Facts[0].Summary, want)
 		}
-		if len(s.Assets) != 1 || s.Assets[0].Type != "ip" {
-			t.Fatalf("expected ip asset for UDP no-response scan, got %+v", s.Assets)
+		if len(s.Assets) != 0 {
+			t.Fatalf("all-filtered UDP host must not record ip asset, got %+v", s.Assets)
 		}
 		d := decodeScanDetail(t, s.Facts[0])
 		if d["filtered_ports"] != float64(1) || fmt.Sprint(d["filtered_reasons"]) != "[no-response]" {
@@ -614,7 +631,7 @@ func TestScanIngestNmapFilteredInconclusive(t *testing.T) {
 		if s.Ports != 1 {
 			t.Fatalf("s.Ports = %d, want 1", s.Ports)
 		}
-		if want := "nmap: host 198.51.100.18 has 1 open ports: 80/tcp"; s.Facts[0].Summary != want {
+		if want := "nmap: host 198.51.100.18 has 1 open ports: 80/tcp; 1 filtered: net-unreach"; s.Facts[0].Summary != want {
 			t.Fatalf("summary = %q, want %q", s.Facts[0].Summary, want)
 		}
 		d := decodeScanDetail(t, s.Facts[0])

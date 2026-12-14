@@ -441,7 +441,10 @@ func (s *scanIngest) addNmapHost(h nmapHost) {
 			detail["raw_filtered_reasons"] = rawReasons
 		}
 	}
-	inconclusive := len(list) == 0 && reachedCount == 0 && unreachCount > 0
+	// A host whose only answers are filtered (including DROP/no-response,
+	// which carries no ICMP unreachable proof) was not shown to be clean:
+	// nothing reached it, so "0 open ports" would be a false positive.
+	inconclusive := len(list) == 0 && reachedCount == 0 && (filteredCount > 0 || unreachCount > 0)
 	var summary string
 	if inconclusive {
 		reasonSuffix := formatNmapReasons(reasons)
@@ -457,6 +460,9 @@ func (s *scanIngest) addNmapHost(h nmapHost) {
 		summary = fmt.Sprintf("nmap: host %s has %d open ports: %s", ip, len(list), strings.Join(shown, ", "))
 		if len(list) > len(shown) {
 			summary += fmt.Sprintf(" and %d more", len(list)-len(shown))
+		}
+		if filteredCount > 0 {
+			summary += fmt.Sprintf("; %d filtered%s", filteredCount, formatNmapReasons(reasons))
 		}
 	}
 	detail["ports"] = ports
