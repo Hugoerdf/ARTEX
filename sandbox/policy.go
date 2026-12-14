@@ -163,6 +163,11 @@ type EgressPolicy struct {
 	denyDomains []DenyRule
 	denyIPs     []netip.Addr
 	denyCIDRs   []netip.Prefix
+	// approvedLoopback holds loopback host addresses the operator scoped
+	// specifically (a /32 or /128 entry) on a panel policy: those open,
+	// while a wide CIDR covering loopback does not (see
+	// NewPanelEgressPolicy).
+	approvedLoopback map[netip.Addr]struct{}
 }
 
 // IsNeverAllowedIP checks the common runner hard denies without resolving a name.
@@ -183,16 +188,27 @@ func IsNeverAllowedIP(addr netip.Addr) bool {
 
 // HostInScope checks a declaration without DNS. Runtime address checks still apply.
 // NewPanelEgressPolicy is NewEgressPolicy for tools that run on the panel
-// host itself (shared browser): loopback, link-local/IMDS and management
-// networks are hard-denied even when a wide scope CIDR covers them, so a
-// panel tool cannot reach the panel or cloud metadata (#1210 residue).
-// Explicit RFC1918 scope still opens, mirroring the worker.
+// host itself (shared browser, a task tool whose scope is already
+// operator-approved only): link-local/IMDS and management networks are
+// hard-denied whatever the scope, and loopback is hard-denied unless the
+// operator scoped that exact loopback address (a /32 or /128 entry). A
+// wide CIDR that merely covers loopback (0.0.0.0/0, 127.0.0.0/8) is not
+// specific approval of the panel host and does not open it (#1210
+// residue). Explicit RFC1918 scope still opens, mirroring the worker.
 func NewPanelEgressPolicy(taskID string, domains, cidrs []string, logger *EgressLogger) (*EgressPolicy, error) {
 	p, err := NewEgressPolicy(taskID, domains, cidrs, logger)
 	if err != nil {
 		return nil, err
 	}
 	p.Never = mustParsePrefixes(neverCIDRs)
+	for _, pfx := range p.CIDRs {
+		if pfx.Bits() == pfx.Addr().BitLen() && pfx.Addr().IsLoopback() {
+			if p.approvedLoopback == nil {
+				p.approvedLoopback = map[netip.Addr]struct{}{}
+			}
+			p.approvedLoopback[pfx.Addr().Unmap()] = struct{}{}
+		}
+	}
 	return p, nil
 }
 
@@ -540,6 +556,14 @@ func (p *EgressPolicy) current(ctx context.Context) (*EgressPolicy, error) {
 	current := *fresh
 	current.Reload = nil
 	current.Never = append(append([]netip.Prefix{}, fresh.Never...), p.Never...)
+	if len(p.approvedLoopback) > 0 {
+		if current.approvedLoopback == nil {
+			current.approvedLoopback = map[netip.Addr]struct{}{}
+		}
+		for addr := range p.approvedLoopback {
+			current.approvedLoopback[addr] = struct{}{}
+		}
+	}
 	if p.Resolver != nil {
 		current.Resolver = p.Resolver
 	}
@@ -559,6 +583,9 @@ func (p *EgressPolicy) inNever(addr netip.Addr) bool {
 		return true
 	}
 	addr = addr.Unmap()
+	if _, ok := p.approvedLoopback[addr]; ok {
+		return false
+	}
 	for _, pfx := range p.Never {
 		if pfx.Contains(addr) {
 			return true
