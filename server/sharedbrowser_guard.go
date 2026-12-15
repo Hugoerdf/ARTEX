@@ -59,34 +59,27 @@ func isPreparedSharedBrowserMCP(m *db.MCPServer) bool {
 	if !isSharedBrowserMCP(m) {
 		return false
 	}
-	args := jsonStrSlice(m.Args)
-	for i := 0; i < len(args); i++ {
-		endpoint := ""
-		if args[i] == "--cdp-endpoint" && i+1 < len(args) {
-			i++
-			endpoint = args[i]
-		} else if v, ok := strings.CutPrefix(args[i], "--cdp-endpoint="); ok {
-			endpoint = v
-		}
-		if endpoint == "" {
-			continue
-		}
-		u, err := url.Parse(endpoint)
-		if err != nil || u.Scheme != "ws" || u.Hostname() != "127.0.0.1" || u.Port() == "" ||
-			u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			return false
-		}
-		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-		return len(parts) == 4 && parts[0] == "cdp" && parts[1] != "" && parts[2] == "devtools" && parts[3] == "browser"
+	// The endpoint (with its per-run token) travels in the child env, never
+	// argv: /proc/<pid>/cmdline is world-readable, environ is owner-only.
+	endpoint := jsonStrMap(m.Env)["PLAYWRIGHT_MCP_CDP_ENDPOINT"]
+	if endpoint == "" {
+		return false
 	}
-	return false
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "ws" || u.Hostname() != "127.0.0.1" || u.Port() == "" ||
+		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	return len(parts) == 4 && parts[0] == "cdp" && parts[1] != "" && parts[2] == "devtools" && parts[3] == "browser"
 }
 
 // sharedBrowserMCPArgs rewrites the browser MCP's arguments to drive the shared
 // browser: launch options that no longer apply (headless, isolated profile, proxy,
-// a browser binary or profile of its own) are dropped, and --cdp-endpoint is set
-// to ARTEX's per-run authenticated CDP proxy endpoint.
-func sharedBrowserMCPArgs(args []string, endpoint string) []string {
+// a browser binary or profile of its own) are dropped. The authenticated CDP
+// endpoint is NOT put in argv (world-readable via /proc/<pid>/cmdline); it goes
+// in PLAYWRIGHT_MCP_CDP_ENDPOINT in the child env instead.
+func sharedBrowserMCPArgs(args []string) []string {
 	withValue := map[string]bool{
 		"--proxy-server": true, "--proxy-bypass": true, "--user-data-dir": true, "--cdp-endpoint": true,
 		"--executable-path": true, "--storage-state": true, "--device": true, "--user-agent": true,
@@ -107,7 +100,7 @@ func sharedBrowserMCPArgs(args []string, endpoint string) []string {
 		}
 		out = append(out, a)
 	}
-	return append(out, "--cdp-endpoint", endpoint)
+	return out
 }
 
 // browserRunHolder names the agent run for the browser lease: the worker intent
@@ -274,7 +267,10 @@ func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPSer
 		return m, false, nil
 	}
 	cp := *m
-	cp.Args = encodeJSON(sharedBrowserMCPArgs(args, endpoint))
+	cp.Args = encodeJSON(sharedBrowserMCPArgs(args))
+	env := jsonStrMap(m.Env)
+	env["PLAYWRIGHT_MCP_CDP_ENDPOINT"] = endpoint
+	cp.Env = encodeJSON(env)
 	return &cp, true, revoke
 }
 
