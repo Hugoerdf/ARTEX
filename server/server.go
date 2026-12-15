@@ -74,6 +74,7 @@ type Server struct {
 	browser                  *sharedBrowser
 	sharedBrowserOn          bool
 	sharedBrowserLockTimeout time.Duration
+	sharedBrowserNoSandbox   bool
 
 	setupMu    sync.Mutex
 	setupToken string // one-time token POST /api/auth/init requires; empty when none is active
@@ -318,6 +319,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 				ProfileDir:          filepath.Join(m.dir, sharedBrowserProfileDir),
 				Priv:                s.execPriv,
 				OperatorLockTimeout: s.sharedBrowserLockTimeout,
+				NoSandbox:           s.sharedBrowserNoSandbox,
 			})
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.execPriv, s.browser) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
