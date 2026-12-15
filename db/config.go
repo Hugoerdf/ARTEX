@@ -525,7 +525,7 @@ type Agent struct {
 	Builtin          bool   `json:"builtin"`
 	Enabled          bool   `json:"enabled"`
 	LLMProfileID     *int64 `json:"llm_profile_id"`    // bound LLM profile; nil = follow the task/conversation pin, then fall back to the globally active one
-	MaxTurns         int    `json:"max_turns"`         // max turns per run; 0 = unlimited
+	MaxTurns         int    `json:"max_turns"`         // max turns per run; 0 = finite default (agent.DefaultAgentMaxTurns), -1 = explicitly unlimited
 	RunSecs          int    `json:"run_seconds"`       // worker per-run wall-clock limit (seconds); 0 = unlimited
 	WebSearch        bool   `json:"web_search"`        // whether web search is enabled (gated by the system-wide switch)
 	InteractiveShell bool   `json:"interactive_shell"` // whether the interactive shell is enabled (persistent PTY session tool family)
@@ -654,10 +654,11 @@ func (d *DB) DeleteAgent(key string) error {
 	return err
 }
 
-// SetAgentMaxTurns updates an agent's max_turns (0 = unlimited).
+// SetAgentMaxTurns updates an agent's max_turns: positive = that cap,
+// 0 = the finite default, -1 = explicitly unlimited. Below -1 is invalid.
 func (d *DB) SetAgentMaxTurns(key string, maxTurns int) error {
-	if maxTurns < 0 {
-		maxTurns = 0
+	if maxTurns < -1 {
+		return fmt.Errorf("max_turns=%d: want a positive cap, 0 for the finite default, or -1 for explicitly unlimited", maxTurns)
 	}
 	_, err := d.Exec(`UPDATE agents SET max_turns=$1 WHERE key=$2`, maxTurns, key)
 	return err

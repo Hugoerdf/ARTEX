@@ -214,6 +214,10 @@ func run() int {
 	// JWT signing key directory (also holds secret.key, see server.NewManager).
 	keyDir := config.KeyDir()
 	// Proxies whose X-Forwarded-For the login rate limit reads; empty trusts none.
+	if _, _, err := agent.BudgetsFromEnv(); err != nil {
+		slog.Error("[config] invalid run budget configuration", "err", err)
+		return 1
+	}
 	trusted, err := server.ParseTrustedProxies(os.Getenv("ARTEX_TRUSTED_PROXIES"))
 	if err != nil {
 		slog.Error("[config] invalid ARTEX_TRUSTED_PROXIES", "err", err)

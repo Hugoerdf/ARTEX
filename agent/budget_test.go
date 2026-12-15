@@ -106,13 +106,53 @@ func TestDispatchStopsUnderOneWorkerEstimate(t *testing.T) {
 	}
 }
 
-func TestBudgetUnsetIsPassthrough(t *testing.T) {
-	for _, v := range []string{"", "0", "abc"} {
-		for _, k := range []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
-			t.Setenv(k, v)
+func TestBudgetDefaultsFiniteAndInvalidFails(t *testing.T) {
+	keys := []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"}
+	// Unset/empty: finite defaults, and a real ledger (never silent unlimited).
+	for _, k := range keys {
+		t.Setenv(k, "")
+	}
+	task, intent, err := BudgetsFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantTask, wantIntent := DefaultBudgets(); task != wantTask || intent != wantIntent {
+		t.Fatalf("defaults = %+v/%+v, want %+v/%+v", task, intent, wantTask, wantIntent)
+	}
+	if task.Tokens == Unlimited || task.Turns == Unlimited || intent.Tokens == Unlimited || intent.Turns == Unlimited {
+		t.Fatalf("defaults must be finite: %+v %+v", task, intent)
+	}
+	if NewBudgetLedger(task, intent) == nil {
+		t.Fatal("finite defaults must produce a ledger")
+	}
+	// Explicit override per dimension; "unlimited" only as the literal opt-out.
+	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "123456")
+	t.Setenv("ARTEX_TASK_BUDGET_TURNS", "unlimited")
+	t.Setenv("ARTEX_INTENT_BUDGET_TOKENS", "Unlimited")
+	t.Setenv("ARTEX_INTENT_BUDGET_TURNS", "7")
+	task, intent, err = BudgetsFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task != (Budget{123456, Unlimited}) || intent != (Budget{Unlimited, 7}) {
+		t.Fatalf("override = %+v/%+v", task, intent)
+	}
+	// All-unlimited is the only passthrough (nil ledger).
+	for _, k := range keys {
+		t.Setenv(k, "unlimited")
+	}
+	task, intent, err = BudgetsFromEnv()
+	if err != nil || NewBudgetLedger(task, intent) != nil {
+		t.Fatalf("all unlimited: err=%v ledger=%v, want nil ledger", err, NewBudgetLedger(task, intent))
+	}
+	// 0, negative and garbage are clear config errors, not Unlimited.
+	for _, v := range []string{"0", "-5", "abc", "1.5"} {
+		for _, k := range keys {
+			t.Setenv(k, "")
 		}
-		if NewBudgetLedger(BudgetsFromEnv()) != nil {
-			t.Fatalf("env %q: got a ledger, want nil (no budget)", v)
+		t.Setenv("ARTEX_TASK_BUDGET_TOKENS", v)
+		if _, _, err := BudgetsFromEnv(); err == nil || !strings.Contains(err.Error(), "ARTEX_TASK_BUDGET_TOKENS") {
+			t.Fatalf("env %q: err = %v, want a named config error", v, err)
 		}
 	}
 	// Without a budget on ctx the planner input and the worker turns are unchanged.

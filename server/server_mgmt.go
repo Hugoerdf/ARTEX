@@ -500,8 +500,11 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		profileChanged = true
 	}
 	if req.MaxTurns != nil {
-		mt := max(*req.MaxTurns, 0)
-		if err := pg.SetAgentMaxTurns(a.Key, mt); err != nil {
+		if *req.MaxTurns < -1 {
+			writeErr(w, 400, "max_turns: want a positive cap, 0 for the finite default, or -1 for explicitly unlimited")
+			return
+		}
+		if err := pg.SetAgentMaxTurns(a.Key, *req.MaxTurns); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

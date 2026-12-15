@@ -456,17 +456,26 @@ func (s *Server) Wait(ctx context.Context) error {
 	}
 }
 
-// agentMaxTurns returns the configured max_turns for an agent key (0 = unlimited,
-// also the fallback when no DB or no row).
+// agentMaxTurns returns the effective max_turns for an agent key: a positive
+// stored value is the cap, stored -1 is the explicit unlimited opt-out
+// (harness 0), and stored 0 / no DB / no row fall back to the finite default
+// instead of silently running unlimited.
 func (s *Server) agentMaxTurns(key string) int {
 	if s.m.pg == nil {
-		return 0
+		return agent.DefaultAgentMaxTurns
 	}
 	a, err := s.m.pg.GetAgentByKey(key)
 	if err != nil || a == nil {
-		return 0
+		return agent.DefaultAgentMaxTurns
 	}
-	return a.MaxTurns
+	switch {
+	case a.MaxTurns > 0:
+		return a.MaxTurns
+	case a.MaxTurns == -1:
+		return 0 // explicit unlimited
+	default:
+		return agent.DefaultAgentMaxTurns
+	}
 }
 
 // agentRunSeconds returns the configured wall-clock run budget (seconds) for an
@@ -1999,8 +2008,9 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if req.TimeoutSeconds < 0 {
-		req.TimeoutSeconds = 0
+	if _, err := db.NormalizeTaskTimeoutSeconds(req.TimeoutSeconds); err != nil {
+		writeErr(w, 400, err.Error())
+		return
 	}
 	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {
 		writeErr(w, 400, fmt.Sprintf("at most %d source tasks may be selected", db.MaxTaskSourceCount))
