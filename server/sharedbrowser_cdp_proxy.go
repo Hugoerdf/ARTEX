@@ -22,9 +22,9 @@ import (
 // requests while the operator holds control or another holder owns the lease
 // receive 403 Forbidden.
 //
-// Residual risk: because playwright-mcp runs under the same executor UID as
-// agent Bash, its --cdp-endpoint argv token is readable via /proc/<pid>/cmdline
-// by same-UID agent processes while that run is active. Mitigations: Chromium
+// The token reaches playwright-mcp via PLAYWRIGHT_MCP_CDP_ENDPOINT in its
+// env, never argv: /proc/<pid>/cmdline is world-readable, environ owner-only.
+// Residual risk: same-UID agent processes can still read environ. Mitigations: Chromium
 // itself exposes no TCP port on Unix (--remote-debugging-pipe), tokens are
 // revoked immediately when the run ends, and this proxy re-checks token
 // validity, operator hold (operatorActiveLocked), and active lease on every

@@ -53,8 +53,8 @@ func TestClassifyHumanCheck(t *testing.T) {
 func TestSharedBrowserMCPArgs(t *testing.T) {
 	in := []string{"--headless", "--browser", "chromium", "--proxy-server", "http://127.0.0.1:8788",
 		"--isolated", "--user-data-dir=/tmp/x", "--caps", "vision", "--cdp-endpoint", "http://old", "--storage-state", "s.json"}
-	got := sharedBrowserMCPArgs(in, "ws://127.0.0.1:9222/cdp/tok/devtools/browser")
-	want := []string{"--browser", "chromium", "--caps", "vision", "--cdp-endpoint", "ws://127.0.0.1:9222/cdp/tok/devtools/browser"}
+	got := sharedBrowserMCPArgs(in)
+	want := []string{"--browser", "chromium", "--caps", "vision"} // token endpoint goes in env, never argv
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %q\nwant %q", got, want)
 	}

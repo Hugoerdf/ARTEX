@@ -47,7 +47,8 @@ func TestSandboxPreparedSharedBrowserMCPIsNarrowlyAllowlisted(t *testing.T) {
 	ctx := t.Context()
 	prepared := &db.MCPServer{
 		Name: "browser", Transport: "stdio", Command: filepath.Join(t.TempDir(), "playwright-mcp"),
-		Args: json.RawMessage(`["--cdp-endpoint","ws://127.0.0.1:9222/cdp/test-token/devtools/browser"]`),
+		Args: json.RawMessage(`[]`),
+		Env:  json.RawMessage(`{"PLAYWRIGHT_MCP_CDP_ENDPOINT":"ws://127.0.0.1:9222/cdp/test-token/devtools/browser"}`),
 	}
 	if !isPreparedSharedBrowserMCP(prepared) {
 		t.Fatal("prepared loopback shared-browser MCP was not recognized")
@@ -56,10 +57,11 @@ func TestSandboxPreparedSharedBrowserMCPIsNarrowlyAllowlisted(t *testing.T) {
 		t.Fatalf("generic stdio dispatch bypassed the sandbox runner: %v", err)
 	}
 	for name, row := range map[string]*db.MCPServer{
-		"ordinary stdio":     {Name: "other", Transport: "stdio", Command: "playwright-mcp", Args: prepared.Args},
+		"ordinary stdio":     {Name: "other", Transport: "stdio", Command: "playwright-mcp", Args: prepared.Args, Env: prepared.Env},
 		"unprepared browser": {Name: "browser", Transport: "stdio", Command: "playwright-mcp", Args: json.RawMessage(`[]`)},
-		"remote CDP":         {Name: "browser", Transport: "stdio", Command: "playwright-mcp", Args: json.RawMessage(`["--cdp-endpoint","ws://example.com:9222/cdp/token/devtools/browser"]`)},
-		"wrong path":         {Name: "browser", Transport: "stdio", Command: "playwright-mcp", Args: json.RawMessage(`["--cdp-endpoint","ws://127.0.0.1:9222/devtools/browser"]`)},
+		"remote CDP":         {Name: "browser", Transport: "stdio", Command: "playwright-mcp", Env: json.RawMessage(`{"PLAYWRIGHT_MCP_CDP_ENDPOINT":"ws://example.com:9222/cdp/token/devtools/browser"}`)},
+		"wrong path":         {Name: "browser", Transport: "stdio", Command: "playwright-mcp", Env: json.RawMessage(`{"PLAYWRIGHT_MCP_CDP_ENDPOINT":"ws://127.0.0.1:9222/devtools/browser"}`)},
+		"token in argv":      {Name: "browser", Transport: "stdio", Command: "playwright-mcp", Args: json.RawMessage(`["--cdp-endpoint","ws://127.0.0.1:9222/cdp/test-token/devtools/browser"]`)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if isPreparedSharedBrowserMCP(row) {
