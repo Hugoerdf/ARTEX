@@ -973,6 +973,9 @@ func (m *matchState) argvAllowPrefix() ([]string, bool) {
 // possibleArgvDecision; a later rule that matches still decides when it
 // denies, since a deny is stricter than that ask.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
+	if d, ok := floorDecision(toolName, input); ok {
+		return d, true
+	}
 	rules, err := i.rules()
 	if err != nil {
 		return storeUnreadableDecision(), true
@@ -1069,6 +1072,9 @@ const builtinRulePrefix = "[built-in]"
 // agent use it (#124, F11). An interceptor without a database and without loaded
 // rules matches nothing. When the rules cannot be loaded it returns a deny.
 func (i *Interceptor) MatchBuiltin(toolName string, input []byte) (Decision, bool) {
+	if d, ok := floorDecision(toolName, input); ok {
+		return d, true
+	}
 	i.mu.RLock()
 	loaded := i.cached != nil
 	i.mu.RUnlock()
