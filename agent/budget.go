@@ -14,7 +14,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// Hierarchical run budgets (off by default). Levels: task -> intent (one worker
+// Hierarchical run budgets (finite by default). Levels: task -> intent (one worker
 // run) -> planner round (counted inside the task). A child's effective budget is
 // min(its own budget, the parent's remaining above the wrap-up reserve). When the
 // task can no longer afford a worker, dispatch stops and the run settles through
@@ -23,7 +23,8 @@ import (
 // one turn per metered call (one row), tokens = input + output; norma's Usage
 // already folds the cache buckets into InputTokens, so they are not added again.
 
-// Unlimited is the cap of a dimension with no budget (env value 0 or unset).
+// Unlimited is the cap of a dimension the operator explicitly set to
+// "unlimited" in the environment. It is never the silent default.
 const Unlimited int64 = math.MaxInt64
 
 const (
@@ -35,6 +36,20 @@ const (
 	DefaultPlannerEstimateTokens = 10_000 // one planner round, until a normal planner round finishes
 	DefaultPlannerEstimateTurns  = 2
 	BudgetWrapupMaxTurns         = 4 // upper bound on turns in a forced budget wrap-up planner round
+
+	// Finite defaults when the env vars are unset/empty, sized from the
+	// estimates above: a task gets ~40 typical worker runs (plus planner
+	// rounds inside the turn cap), one intent gets 5x a typical worker run.
+	// Operators raise/lower them per dimension, or set a dimension to the
+	// literal "unlimited" to opt out explicitly.
+	DefaultTaskBudgetTokens   = 2_000_000
+	DefaultTaskBudgetTurns    = 400
+	DefaultIntentBudgetTokens = 250_000
+	DefaultIntentBudgetTurns  = 50
+
+	// DefaultAgentMaxTurns caps one agent run when max_turns is 0/unset in
+	// the agents table (stored -1 is the explicit unlimited opt-out).
+	DefaultAgentMaxTurns = 50
 )
 
 // ErrTaskBudgetExhausted is returned by a planner provider when the task's
@@ -91,14 +106,48 @@ func addUsage(s Spend, u llm.Usage) Spend {
 }
 
 // BudgetsFromEnv reads ARTEX_TASK_BUDGET_{TOKENS,TURNS} and
-// ARTEX_INTENT_BUDGET_{TOKENS,TURNS}. Unset, 0 or invalid = Unlimited.
-func BudgetsFromEnv() (task, intent Budget) {
-	env := func(k string) int64 {
-		n, _ := strconv.ParseInt(strings.TrimSpace(os.Getenv(k)), 10, 64)
-		return n
+// ARTEX_INTENT_BUDGET_{TOKENS,TURNS}. Per dimension: unset/empty = the finite
+// default, a positive integer = that cap, the literal "unlimited" = explicit
+// opt-out. Zero, negative or unparsable values are a configuration error,
+// never a silent Unlimited.
+func BudgetsFromEnv() (task, intent Budget, err error) {
+	env := func(k string, def int64) (int64, error) {
+		raw := strings.TrimSpace(os.Getenv(k))
+		if raw == "" {
+			return def, nil
+		}
+		if strings.EqualFold(raw, "unlimited") {
+			return Unlimited, nil
+		}
+		n, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil || n <= 0 {
+			return 0, fmt.Errorf("%s=%q: want a positive integer or \"unlimited\" (unset uses the finite default %d)", k, raw, def)
+		}
+		return n, nil
 	}
-	return NewBudget(env("ARTEX_TASK_BUDGET_TOKENS"), env("ARTEX_TASK_BUDGET_TURNS")),
-		NewBudget(env("ARTEX_INTENT_BUDGET_TOKENS"), env("ARTEX_INTENT_BUDGET_TURNS"))
+	var taskTokens, taskTurns, intentTokens, intentTurns int64
+	for _, d := range []struct {
+		key string
+		def int64
+		dst *int64
+	}{
+		{"ARTEX_TASK_BUDGET_TOKENS", DefaultTaskBudgetTokens, &taskTokens},
+		{"ARTEX_TASK_BUDGET_TURNS", DefaultTaskBudgetTurns, &taskTurns},
+		{"ARTEX_INTENT_BUDGET_TOKENS", DefaultIntentBudgetTokens, &intentTokens},
+		{"ARTEX_INTENT_BUDGET_TURNS", DefaultIntentBudgetTurns, &intentTurns},
+	} {
+		if *d.dst, err = env(d.key, d.def); err != nil {
+			return Budget{}, Budget{}, err
+		}
+	}
+	return Budget{taskTokens, taskTurns}, Budget{intentTokens, intentTurns}, nil
+}
+
+// DefaultBudgets is the finite budget pair used when the env is unset (and as
+// the fail-closed fallback if the env is invalid at runtime).
+func DefaultBudgets() (task, intent Budget) {
+	return Budget{DefaultTaskBudgetTokens, DefaultTaskBudgetTurns},
+		Budget{DefaultIntentBudgetTokens, DefaultIntentBudgetTurns}
 }
 
 // BudgetLedger meters one task. The total is restored from llm_usage when the
@@ -114,7 +163,8 @@ type BudgetLedger struct {
 	wrapup       bool // the forced wrap-up has started
 }
 
-// NewBudgetLedger returns nil when no budget is set: callers then change nothing.
+// NewBudgetLedger returns nil only when every dimension is explicitly
+// Unlimited: callers then change nothing.
 func NewBudgetLedger(task, intent Budget) *BudgetLedger {
 	if task == NewBudget(0, 0) && intent == NewBudget(0, 0) {
 		return nil

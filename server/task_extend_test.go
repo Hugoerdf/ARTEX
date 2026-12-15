@@ -120,9 +120,10 @@ func TestExtendTaskHTTPHandlerAndEngineDeadline(t *testing.T) {
 		t.Fatalf("expected 409 on terminal task, got %d (%s)", rec409.Code, rec409.Body.String())
 	}
 
-	// 5. Unbounded task (timeout_seconds=0) returns 409 Conflict.
+	// 5. Explicitly unbounded task (created with timeout_seconds=-1, stored 0)
+	// returns 409 Conflict. Omitting it would get the finite default instead.
 	unboundedTask, err := m.CreateTaskWithOptions("extend-unbounded", "Audit https://target.example.test", db.TaskCreateOptions{
-		TimeoutSeconds: 0,
+		TimeoutSeconds: -1,
 	})
 	if err != nil {
 		t.Fatal(err)

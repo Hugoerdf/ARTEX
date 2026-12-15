@@ -43,7 +43,7 @@ type Task struct {
 	CreatedAt     time.Time  `json:"created_at"`
 	CompletedAt   *time.Time `json:"completed_at,omitempty"` // when it entered a terminal state (done/failed/timeout); nil for non-terminal
 	// Task-level timeout (see the task-level timeout and wrap-up design doc).
-	TimeoutSeconds int        `json:"timeout_seconds"`        // 0=no time limit
+	TimeoutSeconds int        `json:"timeout_seconds"`        // stored 0 = explicitly unlimited (created with -1) or a pre-default legacy task; new tasks default finite
 	FirstRunAt     *time.Time `json:"first_run_at,omitempty"` // when it first actually started running (not created_at); nil=not yet run
 	DeadlineAt     *time.Time `json:"deadline_at,omitempty"`  // = first_run_at + timeout_seconds, shifted forward by paused intervals on resume; nil=unlimited or not yet run
 	// planner heartbeat trigger interval (seconds): when this much time has passed since the
@@ -145,6 +145,29 @@ func NormalizeTaskCompanyIDs(ids []int64) ([]int64, error) {
 		}
 	}
 	return normalized, nil
+}
+
+// DefaultTaskTimeoutSeconds is the finite wall-clock budget a new task gets
+// when timeout_seconds is omitted/0 at creation: 4h, long enough for a real
+// engagement, short enough that a forgotten task settles itself. Creating
+// with timeout_seconds=-1 is the explicit unlimited opt-out (stored as 0);
+// any other negative value is invalid.
+const DefaultTaskTimeoutSeconds = 4 * 60 * 60
+
+// NormalizeTaskTimeoutSeconds resolves a creation-time timeout_seconds:
+// 0 -> the finite default, -1 -> 0 (explicit unlimited), positive -> itself,
+// anything else -> error.
+func NormalizeTaskTimeoutSeconds(sec int) (int, error) {
+	switch {
+	case sec == 0:
+		return DefaultTaskTimeoutSeconds, nil
+	case sec == -1:
+		return 0, nil
+	case sec > 0:
+		return sec, nil
+	default:
+		return 0, fmt.Errorf("timeout_seconds=%d: want a positive number of seconds, 0 for the default %d, or -1 for explicitly unlimited", sec, DefaultTaskTimeoutSeconds)
+	}
 }
 
 func normalizeHeartbeat(sec int) int {
@@ -254,9 +277,11 @@ INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, or
 VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); err != nil {
 		return nil, err
 	}
-	if opts.TimeoutSeconds < 0 {
-		opts.TimeoutSeconds = 0
+	timeoutSeconds, err := NormalizeTaskTimeoutSeconds(opts.TimeoutSeconds)
+	if err != nil {
+		return nil, err
 	}
+	opts.TimeoutSeconds = timeoutSeconds
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
 	taskMode, coverageProfile, coverageRiskClasses, err := NormalizeTaskModeAndCoverage(opts.TaskMode, opts.CoverageProfile, opts.CoverageRiskClasses)
 	if err != nil {

@@ -736,9 +736,15 @@ main agent and chat agents receive a code-owned prompt block with the profile's 
 exact rate/delay flags for the installed scanners. It tells them to test one host at a time, back
 off on 429/503 and never raise the rate to meet a deadline.
 
-**Run budgets (off by default)**: `ARTEX_TASK_BUDGET_TOKENS` / `ARTEX_TASK_BUDGET_TURNS` cap a
+**Run budgets (finite by default)**: `ARTEX_TASK_BUDGET_TOKENS` / `ARTEX_TASK_BUDGET_TURNS` cap a
 task's total spend (planner rounds and workers); `ARTEX_INTENT_BUDGET_TOKENS` /
-`ARTEX_INTENT_BUDGET_TURNS` cap one worker run. Unset or `0` means unlimited. A worker is not
+`ARTEX_INTENT_BUDGET_TURNS` cap one worker run. Unset or empty uses the finite defaults
+(task 2,000,000 tokens / 400 turns, intent 250,000 tokens / 50 turns); a positive integer
+overrides one dimension and the literal `unlimited` opts that dimension out explicitly.
+`0`, negative or invalid values refuse startup instead of silently meaning unlimited.
+Likewise a new task's `timeout_seconds` defaults to 4 hours when omitted/`0` (`-1` is the
+explicit no-limit opt-out), and an agent's `max_turns` of `0` means the finite default of
+50 turns per run (`-1` is explicitly unlimited). A worker is not
 started when the remaining task budget cannot cover its estimated cost (the average of finished
 workers, else 50,000 tokens and 10 turns). Near the wrap-up reserve (the larger of 5% and 20,000
 tokens, and 2 turns) the task enters a forced wrap-up: the planner writes a summary and final goal
