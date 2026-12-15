@@ -187,7 +187,7 @@ func (t *sharedBrowserTool) Call(ctx context.Context, in json.RawMessage, tc *ac
 // dangerous schemes like file:// or chrome://).
 func sandboxCheckBrowserInput(ctx context.Context, toolName string, raw json.RawMessage) error {
 	info, _ := agent.ResolveSandboxRunInfo(ctx)
-	policy, err := sandbox.NewEgressPolicy(info.TaskID, info.ScopeDomains, info.ScopeCIDRs, nil)
+	policy, err := sandbox.NewPanelEgressPolicy(info.TaskID, info.ScopeDomains, info.ScopeCIDRs, nil)
 	if err != nil {
 		return fmt.Errorf("invalid task egress policy: %w", err)
 	}
