@@ -300,6 +300,13 @@ cd recon && npm ci --ignore-scripts
 node runtime_harvest.js config.json
 ```
 
+TLS verification and the Chromium sandbox are on by default. For a target
+with an invalid certificate, opt in explicitly with `"insecureTls": true`
+in config.json (or `HARVEST_INSECURE_TLS=1`); `--no-sandbox` likewise needs
+`"noSandbox": true` (or `HARVEST_NO_SANDBOX=1`, added automatically with a
+warning only when running as root). Either opt-in is warned on stderr and
+recorded under `security` in `runtime_api.json` — never enable silently.
+
 ### 3b — Coverage dynamic enumeration (mandatory)
 
 1. Main nav/sidebar — click each item, wait 1–3s for the network

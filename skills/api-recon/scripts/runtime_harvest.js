@@ -29,16 +29,24 @@
  *   "proxy": "http://127.0.0.1:8080",           // optional; also HTTP_PROXY / HTTPS_PROXY
  *   "waitUntil": "domcontentloaded",            // prefer over networkidle2 for large SPAs
  *   "routeTimeout": 12000,
- *   "waitMs": 1200, "perRouteMs": 900, "headless": true
+ *   "waitMs": 1200, "perRouteMs": 900, "headless": true,
+ *   "insecureTls": false,                       // OPT-IN ONLY: accept invalid target certs
+ *                                               // (or env HARVEST_INSECURE_TLS=1). Default
+ *                                               // verifies TLS; enabling is warned on
+ *                                               // stderr and recorded in runtime_api.json.
+ *   "noSandbox": false                          // OPT-IN ONLY: Chromium --no-sandbox
+ *                                               // (or env HARVEST_NO_SANDBOX=1). Added
+ *                                               // automatically, with a warning, only
+ *                                               // when running as root (Chromium refuses
+ *                                               // its sandbox there).
  * }
  */
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 const fs = require('fs');
 const path = require('path');
 
-let puppeteer;
-try { puppeteer = require('puppeteer-core'); }
-catch (e) { console.error("[!] run `npm ci --ignore-scripts` in the scripts/ dir first (needs puppeteer-core)"); process.exit(1); }
+function envOptIn(name) {
+  return ['1', 'true', 'yes'].includes(String(process.env[name] || '').toLowerCase());
+}
 
 function loadCfg(p) {
   const c = JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -57,8 +65,38 @@ function loadCfg(p) {
   c.recordWs = c.recordWs !== false;                 // record WebSocket frames + SSE endpoints
   c.respMax = c.respMax || 600;                       // truncation length for captured bodies
   c.proxy = c.proxy || process.env.HTTP_PROXY || process.env.HTTPS_PROXY || '';
+  // Secure defaults: TLS verification on, Chromium sandbox on. Both are
+  // explicit opt-ins (config or env), never silent.
+  c.insecureTls = c.insecureTls === true || envOptIn('HARVEST_INSECURE_TLS');
+  c.noSandbox = c.noSandbox === true || envOptIn('HARVEST_NO_SANDBOX');
   (c.stubs || []).forEach(s => s._re = new RegExp(s.match));
   return c;
+}
+
+// Chromium cannot use its sandbox as root; only then is --no-sandbox
+// necessary rather than an operator opt-in.
+function sandboxUnavailable() {
+  return typeof process.getuid === 'function' && process.getuid() === 0;
+}
+
+function launchArgsFor(cfg) {
+  const args = ['--disable-dev-shm-usage'];
+  if (cfg.noSandbox || sandboxUnavailable()) args.push('--no-sandbox');
+  if (cfg.insecureTls) args.push('--ignore-certificate-errors');
+  if (cfg.proxy) args.push(`--proxy-server=${cfg.proxy}`);
+  return args;
+}
+
+// Non-silent record of every weakened default, for stderr and the output.
+function securityPosture(cfg) {
+  const warnings = [];
+  if (cfg.insecureTls)
+    warnings.push('insecureTls opt-in: TLS certificate verification DISABLED for browser and forwarded requests');
+  if (cfg.noSandbox)
+    warnings.push('noSandbox opt-in: Chromium sandbox DISABLED');
+  else if (sandboxUnavailable())
+    warnings.push('running as root: Chromium sandbox unavailable, --no-sandbox added');
+  return { insecureTls: !!cfg.insecureTls, noSandbox: cfg.noSandbox || sandboxUnavailable(), warnings };
 }
 
 function cookieValue(v) {
@@ -81,8 +119,14 @@ function neutralize(txt, n) {
   return txt;
 }
 
-(async () => {
+async function main() {
+  let puppeteer;
+  try { puppeteer = require('puppeteer-core'); }
+  catch (e) { console.error("[!] run `npm ci --ignore-scripts` in the scripts/ dir first (needs puppeteer-core)"); process.exit(1); }
   const cfg = loadCfg(process.argv[2] || 'config.json');
+  const security = securityPosture(cfg);
+  for (const w of security.warnings) console.error(`[!] SECURITY: ${w}`);
+  if (cfg.insecureTls) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
   const origin = new URL(cfg.baseUrl).origin;
   const host = new URL(cfg.baseUrl).hostname;
   const rec = [];           // {m,u,b,resp,ct}
@@ -94,11 +138,10 @@ function neutralize(txt, n) {
     process.env.HTTP_PROXY = cfg.proxy;
     process.env.HTTPS_PROXY = cfg.proxy;
   }
-  const launchArgs = ['--no-sandbox', '--disable-dev-shm-usage', '--ignore-certificate-errors'];
-  if (cfg.proxy) launchArgs.push(`--proxy-server=${cfg.proxy}`);
   const browser = await puppeteer.launch({
     executablePath: cfg.chromium, headless: cfg.headless ? 'new' : false,
-    args: launchArgs
+    ignoreHTTPSErrors: cfg.insecureTls,
+    args: launchArgsFor(cfg)
   });
   const page = await browser.newPage();
 
@@ -210,7 +253,7 @@ function neutralize(txt, n) {
   const wsUniq = [...new Set(ws.map(f => f.url))].filter(Boolean).sort();
   const outdir = path.dirname(process.argv[2] || '.');
   fs.writeFileSync(path.join(outdir, 'runtime_api.json'),
-    JSON.stringify({ shell, uniq, perRoute, rec, ws, wsEndpoints: wsUniq, sse: [...sse] }, null, 2));
+    JSON.stringify({ security, shell, uniq, perRoute, rec, ws, wsEndpoints: wsUniq, sse: [...sse] }, null, 2));
 
   // merge with static
   let merged = new Set(uniq.map(x => x.split(' ')[1]));
@@ -225,4 +268,7 @@ function neutralize(txt, n) {
   console.log(`[+] merged unique paths: ${merged.size}  -> api_merged.txt`);
   console.log(`[+] full detail -> runtime_api.json (per-route + bodies + ws frames + sse)`);
   await browser.close();
-})();
+}
+
+if (require.main === module) main();
+module.exports = { loadCfg, launchArgsFor, securityPosture, envOptIn };
