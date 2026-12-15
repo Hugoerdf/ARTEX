@@ -973,7 +973,7 @@ func (m *matchState) argvAllowPrefix() ([]string, bool) {
 // possibleArgvDecision; a later rule that matches still decides when it
 // denies, since a deny is stricter than that ask.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
-	if d, ok := floorDecision(toolName, input); ok {
+	if d, ok := i.floorOrBuiltin(toolName, input); ok {
 		return d, true
 	}
 	rules, err := i.rules()
@@ -1070,23 +1070,51 @@ const builtinRulePrefix = "[built-in]"
 // enter the rule system. It returns the first match in priority order. User rules,
 // allow and ask rules, and the judge are not consulted. The planner and the main
 // agent use it (#124, F11). An interceptor without a database and without loaded
-// rules matches nothing. When the rules cannot be loaded it returns a deny.
+// rules matches nothing but the destructive floor. When the rules cannot be
+// loaded it returns a deny.
 func (i *Interceptor) MatchBuiltin(toolName string, input []byte) (Decision, bool) {
-	if d, ok := floorDecision(toolName, input); ok {
+	if d, ok := i.floorOrBuiltin(toolName, input); ok {
 		return d, true
 	}
+	d, ok, err := i.matchBuiltinDeny(toolName, input)
+	if err != nil {
+		return storeUnreadableDecision(), true
+	}
+	return d, ok
+}
+
+// floorOrBuiltin decides a destructive-floor match. The floor is what makes
+// the deny unloosable, but when an enabled built-in deny rule also matches,
+// that rule reports the decision under its own name ("[built-in] ..."), as
+// it did before the floor existed; only when no built-in rule matches —
+// deleted, disabled, or a spelling only the floor catches — does the floor
+// report itself, with RuleName exactly "floor".
+func (i *Interceptor) floorOrBuiltin(toolName string, input []byte) (Decision, bool) {
+	fd, ok := floorDecision(toolName, input)
+	if !ok {
+		return Decision{}, false
+	}
+	if d, ok, _ := i.matchBuiltinDeny(toolName, input); ok {
+		return d, true
+	}
+	return fd, true
+}
+
+// matchBuiltinDeny is the built-in deny scan MatchBuiltin documents, without
+// the floor. A rule-load error is returned for the caller to fail closed on.
+func (i *Interceptor) matchBuiltinDeny(toolName string, input []byte) (Decision, bool, error) {
 	i.mu.RLock()
 	loaded := i.cached != nil
 	i.mu.RUnlock()
 	if !loaded && i.db == nil {
-		return Decision{}, false
+		return Decision{}, false, nil
 	}
 	if !i.IsToolEnabled(toolName) {
-		return Decision{}, false
+		return Decision{}, false, nil
 	}
 	rules, err := i.rules()
 	if err != nil {
-		return storeUnreadableDecision(), true
+		return Decision{}, false, err
 	}
 	ms := matchState{toolName: toolName, input: input}
 	for idx := range rules {
@@ -1096,9 +1124,9 @@ func (i *Interceptor) MatchBuiltin(toolName string, input []byte) (Decision, boo
 		}
 		d := persistenceDecision(r)
 		d.TimeoutEnabled, d.TimeoutSeconds, d.TimeoutAction = false, 0, ""
-		return d, true
+		return d, true, nil
 	}
-	return Decision{}, false
+	return Decision{}, false, nil
 }
 
 // SetRulesForTest installs rules (in priority order) as the loaded rule set, with

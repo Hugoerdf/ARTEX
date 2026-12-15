@@ -49,7 +49,7 @@ func floorDecision(toolName string, input []byte) (Decision, bool) {
 		if f.re.MatchString(text) {
 			return Decision{
 				Action:   "deny",
-				RuleName: "[floor] " + f.name,
+				RuleName: "floor",
 				Message:  "blocked by the built-in destructive-command floor (" + f.name + "); this cannot be allowed by an intercept rule",
 			}, true
 		}
