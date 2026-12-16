@@ -142,7 +142,14 @@ func newFakeDockerBackend(t *testing.T, f http.Handler) *DockerBackend {
 		_ = srv.Close()
 		_ = ln.Close()
 	})
-	return NewDockerBackend(DockerConfig{SocketPath: sock})
+	// Writable roots under the test dir: controlled DNS writes the dead
+	// resolver file under AuditRoot before creating worker/MCP containers,
+	// and the production defaults (/app/data/...) are not writable in CI.
+	return NewDockerBackend(DockerConfig{
+		SocketPath:    sock,
+		WorkspaceRoot: filepath.Join(dir, "tasks"),
+		AuditRoot:     filepath.Join(dir, "egress-audit"),
+	})
 }
 
 func seedTask(b *DockerBackend, taskID, workerID, proxyID, netName string) *taskContainers {
