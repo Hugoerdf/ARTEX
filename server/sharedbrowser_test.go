@@ -587,3 +587,44 @@ func TestSharedBrowserNoSandboxDecision(t *testing.T) {
 		}
 	}
 }
+
+// TestSharedBrowserEgressHardeningArgs: no parallel egress paths (QUIC,
+// non-proxied WebRTC UDP), no loopback proxy bypass, cache inside profile.
+func TestSharedBrowserEgressHardeningArgs(t *testing.T) {
+	args := sharedBrowserArgs("/data/browser-profiles/task-7", "http://127.0.0.1:8788", "", "linux", false)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--proxy-bypass-list=<-loopback>", "--disk-cache-dir=/data/browser-profiles/task-7/cache"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in %v", want, args)
+		}
+	}
+	if err := requireBrowserEgress(""); err == nil {
+		t.Fatal("empty proxy must fail closed in sandbox-required mode")
+	}
+	if err := requireBrowserEgress("http://127.0.0.1:8788"); err != nil {
+		t.Fatalf("proxy present must pass: %v", err)
+	}
+}
+
+// TestDecideBrowserRequestInPath: redirects/subresources/WebSocket URLs are
+// decided by the same policy in the network path, not only tool arguments.
+func TestDecideBrowserRequestInPath(t *testing.T) {
+	ctx := agent.WithSandboxRunInfo(context.Background(), agent.SandboxRunInfo{
+		TaskID: "7", ScopeCIDRs: []string{"198.51.100.7/32"},
+	})
+	guard, id, err := browserNetGuard(ctx)
+	if err != nil || id != "task-7" {
+		t.Fatalf("guard: id=%q err=%v", id, err)
+	}
+	for _, u := range []string{"http://198.51.100.7/page", "https://198.51.100.7/app.js", "wss://198.51.100.7/socket", "data:text/plain,hi", "blob:http://198.51.100.7/x"} {
+		if err := decideBrowserRequest(context.Background(), guard, u); err != nil {
+			t.Fatalf("allowed %s blocked: %v", u, err)
+		}
+	}
+	for _, u := range []string{"http://198.51.100.8/redirected", "http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:8787/api", "file:///etc/passwd", "chrome://settings"} {
+		if err := decideBrowserRequest(context.Background(), guard, u); err == nil {
+			t.Fatalf("denied %s allowed", u)
+		}
+	}
+}

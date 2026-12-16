@@ -113,6 +113,13 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 						browserRevokes = append(browserRevokes, revoke)
 					}
 					usedSharedBrowser = usedSharedBrowser || shared
+					if agent.SandboxRequired() && !shared {
+						// No private-browser fallback in required mode: it
+						// would browse with direct network access outside
+						// the task egress policy.
+						log.Printf("[sandbox] skipping browser MCP %q: shared browser with controlled egress unavailable", m.Name)
+						continue
+					}
 				}
 				var cl mcpClient
 				if shared {
