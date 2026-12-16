@@ -146,7 +146,7 @@ func newFakeDockerBackend(t *testing.T, f http.Handler) *DockerBackend {
 }
 
 func seedTask(b *DockerBackend, taskID, workerID, proxyID, netName string) *taskContainers {
-	tc := &taskContainers{taskID: taskID, workerID: workerID, proxyID: proxyID, netName: netName, egressToken: "seed-token", workerEgressToken: "seed-token"}
+	tc := &taskContainers{taskID: taskID, workerID: workerID, proxyID: proxyID, netName: netName, egressToken: "seed-token", workerEgressToken: "seed-token", workerControlledDNS: true}
 	b.tasks[taskID] = tc
 	return tc
 }

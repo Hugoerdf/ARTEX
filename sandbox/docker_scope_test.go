@@ -120,8 +120,11 @@ func TestDockerBackendRecreatesProxyWhenScopeApproved(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if workerCreates != 1 {
-		t.Fatalf("workerCreates = %d, want 1 (proxy should update without recreating worker)", workerCreates)
+	// Controlled DNS pins the proxy name in the worker's /etc/hosts, so a
+	// proxy recreated on a new address (scope change) recreates the worker
+	// too; the workspace bind persists across it.
+	if workerCreates != 3 {
+		t.Fatalf("workerCreates = %d, want 3 (one per proxy address)", workerCreates)
 	}
 	if proxyDeletes != 3 || len(proxyEnvs) != 3 {
 		t.Fatalf("proxyDeletes=%d len(proxyEnvs)=%d, want 3/3", proxyDeletes, len(proxyEnvs))

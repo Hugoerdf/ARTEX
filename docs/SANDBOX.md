@@ -45,8 +45,15 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    exceptions do not open task egress. On upgrade, replace and verify existing
    task proxies before resuming tasks; a runner restart alone is insufficient.
    See [management-network destinations](../SECURITY.md#management-network-destinations).
-   `ARTEX_TASK_DNS` can pin the proxy's resolver; the worker never resolves
-   names. A `deny_rules` list (`exact_domain`, `domain_suffix`, `fuzzy_domain`,
+   `ARTEX_TASK_DNS` can pin the proxy's resolver; the worker and MCP
+   containers never resolve names themselves. They carry a dead resolver
+   (`nameserver 127.0.0.1`) bound over `/etc/resolv.conf`, so Docker's
+   embedded resolver (127.0.0.11) cannot forward their lookups to the host
+   upstream and leak queried names, and the proxy name is pinned in
+   `/etc/hosts`. Names reach the proxy in CONNECT/SOCKS requests and are
+   resolved only there, under scope policy, with the answer checked and
+   pinned before dialling. A proxy recreated on a new address recreates
+   the worker so the pin stays true. A `deny_rules` list (`exact_domain`, `domain_suffix`, `fuzzy_domain`,
    `exact_ip`, `cidr`) is applied **before** the allowlists and to resolved
    addresses, so a rule denies even when the host is in scope. Exec and stdio
    MCP requests both carry the list to the runner, which hands it to the proxy;

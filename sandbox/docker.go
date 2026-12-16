@@ -39,9 +39,12 @@ type DockerConfig struct {
 	HostKeysRoot      string                // host path backing KeysRoot, for the refused-roots gate
 	TaskNetPrefix     string                // default artex-task-
 	EgressNet         string                // default egress-net
-	// TaskDNS overrides the DNS servers of the egress proxy. The worker does
-	// not resolve names, so it keeps no DNS configuration. Empty keeps
-	// Docker's default (the embedded resolver at 127.0.0.11). On Docker
+	// TaskDNS overrides the DNS servers of the egress proxy, the only
+	// component that resolves names: the worker and MCP containers get a
+	// dead resolver (127.0.0.1) bound over /etc/resolv.conf, so Docker's
+	// embedded resolver (127.0.0.11) never forwards their lookups upstream
+	// and names cannot leak. Empty keeps Docker's default for the proxy.
+	// On Docker
 	// Desktop, and any host where the embedded resolver forwards to a slow
 	// upstream, per-request DNS overhead can exceed the egress proxy's
 	// resolve budget; explicit servers keep it low.
@@ -76,6 +79,11 @@ type captureRequest struct {
 // labelCaptureCA marks a worker created with the capture CA mount.
 const labelCaptureCA = "artex.capture_ca"
 
+// labelControlledDNS marks a worker created with the dead resolver bound
+// over /etc/resolv.conf. A recovered worker without it still carries
+// Docker's embedded resolver and is replaced before it runs again.
+const labelControlledDNS = "artex.controlled_dns"
+
 // captureCAFile is the recording CA inside a task's capture directory.
 const captureCAFile = "ca.pem"
 
@@ -109,6 +117,12 @@ type taskContainers struct {
 	// Protected by cleanupMu.
 	egressToken       string
 	workerEgressToken string
+	// workerProxyAddr is the proxy address pinned in the worker's
+	// /etc/hosts (ExtraHosts) at creation; workerControlledDNS says the
+	// worker carries the dead resolver. A proxy recreated on another
+	// address, or a recovered pre-controlled-DNS worker, replaces it.
+	workerProxyAddr     string
+	workerControlledDNS bool
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
@@ -346,6 +360,7 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 		case ComponentWorker:
 			tc.workerID = c.ID
 			tc.workerCapture = c.Labels[labelCaptureCA] == "1"
+			tc.workerControlledDNS = c.Labels[labelControlledDNS] == "1"
 		case ComponentProxy:
 			// Its scope and never-list are not known here, and a runner update
 			// may have changed them: remove it. ensureTask starts a new one at
@@ -960,8 +975,11 @@ func taskResolverFile(servers []string) []byte {
 // with a letter or a digit (isValidTaskID), so it is never a task's audit
 // directory.
 const (
-	resolverDirName  = "_resolver"
-	resolverFileName = "resolv.conf"
+	resolverDirName      = "_resolver"
+	resolverFileName     = "resolv.conf"
+	workerResolverName   = "worker-resolv.conf"
+	controlledDNSVersion = "1"
+	deadResolverFile     = "nameserver 127.0.0.1\noptions ndots:1 timeout:1 attempts:1\n"
 )
 
 func isGVisorRuntime(name, path string) bool {
@@ -1025,6 +1043,23 @@ func (b *DockerBackend) usesGVisorRuntime(ctx context.Context) bool {
 // and renames are anchored on os.Root directory descriptors and never open the
 // target by name for writing; a link at AuditRoot or _resolver is refused.
 func (b *DockerBackend) writeTaskResolverFile() error {
+	return b.writeResolverFile(resolverFileName, taskResolverFile(b.cfg.TaskDNS))
+}
+
+// writeWorkerResolverFile writes the dead resolver bound into workers and
+// MCP containers: lookups go to 127.0.0.1, where nothing listens, instead
+// of Docker's embedded resolver forwarding them to the host upstream.
+// Names reach the egress proxy in CONNECT/SOCKS requests and are resolved
+// there, under scope policy, with the answer pinned before dialling.
+func (b *DockerBackend) writeWorkerResolverFile() error {
+	return b.writeResolverFile(workerResolverName, []byte(deadResolverFile))
+}
+
+func (b *DockerBackend) workerResolverBind(ctx context.Context) string {
+	return filepath.Join(b.resolveHostAuditRoot(ctx), resolverDirName, workerResolverName) + ":/etc/resolv.conf:ro"
+}
+
+func (b *DockerBackend) writeResolverFile(name string, content []byte) error {
 	if fi, err := os.Lstat(b.cfg.AuditRoot); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 			return fmt.Errorf("%s is not a directory", b.cfg.AuditRoot)
@@ -1069,7 +1104,7 @@ func (b *DockerBackend) writeTaskResolverFile() error {
 	if err != nil {
 		return err
 	}
-	_, err = tmp.Write(taskResolverFile(b.cfg.TaskDNS))
+	_, err = tmp.Write(content)
 	if err == nil {
 		err = tmp.Chmod(0o644)
 	}
@@ -1077,7 +1112,7 @@ func (b *DockerBackend) writeTaskResolverFile() error {
 		err = cerr
 	}
 	if err == nil {
-		err = dirRoot.Rename(tmpName, resolverFileName)
+		err = dirRoot.Rename(tmpName, name)
 	}
 	if err != nil {
 		_ = dirRoot.Remove(tmpName)
@@ -1280,6 +1315,14 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		}
 		tc.workerID = ""
 	}
+	// A worker without the dead resolver (recovered from before controlled
+	// DNS) would leak names through Docker's embedded resolver: replace it.
+	if tc.workerID != "" && !tc.workerControlledDNS {
+		if err := b.removeContainer(ctx, tc.workerID); err != nil {
+			return nil, err
+		}
+		tc.workerID = ""
+	}
 
 	if tc.scopeHash == sh {
 		proxyOK := false
@@ -1431,6 +1474,16 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.scopeHash = sh
 	}
 
+	// The worker pins the proxy name to the address it was created with
+	// (ExtraHosts, since its resolver is dead). A proxy recreated on
+	// another address leaves that pin stale: replace the worker.
+	if tc.workerID != "" && tc.workerProxyAddr != tc.proxyAddr {
+		if err := b.removeContainer(ctx, tc.workerID); err != nil {
+			return nil, err
+		}
+		tc.workerID = ""
+	}
+
 	// Recover does not know the proxy's scope. After reconciling the proxy,
 	// start any tracked worker before reusing it, including workers found stopped
 	// after a Docker restart.
@@ -1442,6 +1495,9 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 	if tc.workerID == "" {
 		if err := b.removeContainer(ctx, workerName); err != nil {
 			log.Printf("[runner] remove stale worker %s before create: %v", workerName, err)
+		}
+		if err := b.writeWorkerResolverFile(); err != nil {
+			return nil, fmt.Errorf("write worker resolver file: %w", err)
 		}
 		proxyURL := fmt.Sprintf("http://%s%s:%d", proxyAuthUserinfo(tc.egressToken), proxyName, DefaultProxyPort)
 		socksURL := fmt.Sprintf("socks5h://%s%s:%d", proxyAuthUserinfo(tc.egressToken), proxyName, DefaultSocksPort)
@@ -1468,9 +1524,10 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 				"no_proxy=localhost,127.0.0.1",
 			},
 			"Labels": map[string]string{
-				LabelTask:      taskID,
-				LabelComponent: ComponentWorker,
-				LabelManagedBy: ManagedByRunner,
+				LabelTask:          taskID,
+				LabelComponent:     ComponentWorker,
+				LabelManagedBy:     ManagedByRunner,
+				labelControlledDNS: controlledDNSVersion,
 			},
 			"HostConfig": map[string]any{
 				"ReadonlyRootfs": true,
@@ -1490,11 +1547,21 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 					WorkerPycachePrefix + "/home/exec": fmt.Sprintf("rw,noexec,nosuid,size=64m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
 				},
 				"Binds": append(
-					[]string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"},
+					[]string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw", b.workerResolverBind(ctx)},
 					b.workerExtraBinds(ctx)...,
 				),
+				// Controlled DNS: the dead resolv.conf above suppresses
+				// Docker's embedded resolver; Dns repeats it for any path
+				// that regenerates the file, and the proxy name is pinned
+				// in /etc/hosts so proxy URLs still resolve.
+				"Dns":         []string{"127.0.0.1"},
+				"DnsSearch":   []string{},
+				"DnsOptions":  []string{"ndots:1", "timeout:1", "attempts:1"},
 				"NetworkMode": netName,
 			},
+		}
+		if tc.proxyAddr != "" {
+			workerSpec["HostConfig"].(map[string]any)["ExtraHosts"] = []string{proxyName + ":" + tc.proxyAddr}
 		}
 		withCapture := b.cfg.CaptureUpstream != ""
 		if withCapture {
@@ -1528,6 +1595,8 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.workerID = wid
 		tc.workerEgressToken = tc.egressToken
 		tc.workerCapture = withCapture
+		tc.workerProxyAddr = tc.proxyAddr
+		tc.workerControlledDNS = true
 	}
 
 	return tc, nil
