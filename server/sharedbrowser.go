@@ -152,6 +152,8 @@ type sharedBrowser struct {
 	cdpProxy     *cdpProxy
 	profileScope string // isolated per-task / per-session scope
 	proxy        string
+	netGuard     func(context.Context, string) error // per-request egress check (Fetch interception), nil outside sandbox-required runs
+	guardID      string
 	caSPKI       string // SHA-256 base64 SPKI pin of ARTEX's recording CA
 	lastErr      string
 
@@ -359,6 +361,12 @@ func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string, noSandbox bool) [
 		"--no-default-browser-check",
 		"--password-store=basic",
 		"--disable-dev-shm-usage",
+		// No parallel egress paths: QUIC/HTTP3 (UDP) and non-proxied WebRTC
+		// UDP would bypass the HTTP egress proxy and its policy.
+		"--disable-quic",
+		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+		// Cache lives inside the isolated per-scope profile, never shared.
+		"--disk-cache-dir="+filepath.Join(profileDir, "cache"),
 		fmt.Sprintf("--window-size=%d,%d", sharedBrowserWidth, sharedBrowserHeight),
 	)
 	if goos == "linux" && noSandbox {
@@ -368,6 +376,10 @@ func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string, noSandbox bool) [
 	}
 	if proxy != "" {
 		args = append(args, "--proxy-server="+proxy)
+		// Chromium implicitly bypasses the proxy for loopback; remove that
+		// bypass so even loopback destinations traverse the egress proxy
+		// and its policy instead of reaching panel-local services directly.
+		args = append(args, "--proxy-bypass-list=<-loopback>")
 	}
 	if caSPKI != "" {
 		// Pin only ARTEX's recording-proxy CA public key; never disable TLS verification globally.
@@ -379,6 +391,19 @@ func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string, noSandbox bool) [
 // Ensure starts the browser for the given isolated profile scope (task or
 // session), or restarts it when the scope, proxy, or capture CA pin changed.
 func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, holder string) error {
+	return b.ensure(ctx, scope, proxy, caCertPath, holder, "", nil)
+}
+
+// EnsureWithNetGuard is Ensure plus a per-request egress guard enforced in
+// the network path via CDP Fetch interception: every request the page makes
+// (navigation, redirect hop, subresource, WebSocket handshake) is checked
+// before it leaves, not only the URL in the tool argument. A changed guard
+// identity restarts the browser so no session keeps the old policy.
+func (b *sharedBrowser) EnsureWithNetGuard(ctx context.Context, scope, proxy, caCertPath, holder, guardID string, guard func(context.Context, string) error) error {
+	return b.ensure(ctx, scope, proxy, caCertPath, holder, guardID, guard)
+}
+
+func (b *sharedBrowser) ensure(ctx context.Context, scope, proxy, caCertPath, holder, guardID string, guard func(context.Context, string) error) error {
 	scope = sanitizeProfileScope(scope)
 	var caSPKI string
 	if proxy != "" && caCertPath != "" {
@@ -396,7 +421,7 @@ func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, ho
 	b.mu.Lock()
 	now := b.now()
 	running := b.conn != nil
-	same := b.profileScope == scope && b.proxy == proxy && b.caSPKI == caSPKI
+	same := b.profileScope == scope && b.proxy == proxy && b.caSPKI == caSPKI && b.guardID == guardID
 	busyOther := running && !same && (b.operatorActiveLocked(now) || (b.lease.holder != "" && b.lease.holder != holder && b.lease.activeLocked(now)))
 	otherLabel := b.lease.label
 	b.mu.Unlock()
@@ -413,6 +438,9 @@ func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, ho
 		log.Printf("[browser] profile/proxy changed (%s -> %s); restarting shared browser", b.profileScope, scope)
 		b.stopLocked()
 	}
+	b.mu.Lock()
+	b.netGuard, b.guardID = guard, guardID
+	b.mu.Unlock()
 	err := b.launch(ctx, scope, proxy, caSPKI)
 	b.mu.Lock()
 	if err != nil {
@@ -484,6 +512,10 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	b.viewed, b.castSess, b.pinned = "", "", false
 	b.mu.Unlock()
 
+	// Downloads land inside the isolated profile, never a shared folder.
+	_, _ = conn.Call(ctx, "", "Browser.setDownloadBehavior", map[string]any{
+		"behavior": "allow", "downloadPath": filepath.Join(profileDir, "downloads"), "eventsEnabled": true,
+	})
 	if _, err := conn.Call(ctx, "", "Target.setDiscoverTargets", map[string]any{"discover": true}); err != nil {
 		b.stopLocked()
 		return fmt.Errorf("watch browser tabs: %w", err)
@@ -550,6 +582,7 @@ func (b *sharedBrowser) watch(cmd *exec.Cmd, conn *cdpConn, exited <-chan struct
 	var proxyToClose *cdpProxy
 	if b.conn == conn {
 		b.conn, b.cmd = nil, nil
+		b.netGuard, b.guardID = nil, ""
 		proxyToClose, b.cdpProxy = b.cdpProxy, nil
 		b.pages = map[string]*sbPage{}
 		b.sessions = map[string]string{}
@@ -638,7 +671,14 @@ func (b *sharedBrowser) onEvent(method, sessionID string, params json.RawMessage
 		if switchView {
 			b.viewed = ti.TargetID
 		}
+		guarded := b.netGuard != nil
 		b.mu.Unlock()
+		if guarded {
+			// Attach our own session to every page target so Fetch
+			// interception covers tabs Playwright opened, not only the
+			// viewed one.
+			go func() { _, _, _ = b.session(b.parent, ti.TargetID) }()
+		}
 		if switchView {
 			go b.refreshScreencast()
 		}
@@ -682,6 +722,31 @@ func (b *sharedBrowser) onEvent(method, sessionID string, params json.RawMessage
 			b.castSess = ""
 		}
 		b.mu.Unlock()
+	case "Fetch.requestPaused":
+		var p struct {
+			RequestID string `json:"requestId"`
+			Request   struct {
+				URL string `json:"url"`
+			} `json:"request"`
+		}
+		if json.Unmarshal(params, &p) != nil || p.RequestID == "" {
+			return
+		}
+		b.mu.Lock()
+		conn, guard := b.conn, b.netGuard
+		b.mu.Unlock()
+		if conn == nil {
+			return
+		}
+		// Decide off the read loop: the guard may resolve DNS.
+		go func() {
+			if err := decideBrowserRequest(b.parent, guard, p.Request.URL); err != nil {
+				log.Printf("[browser] egress guard blocked %s: %v", p.Request.URL, err)
+				conn.Send(sessionID, "Fetch.failRequest", map[string]any{"requestId": p.RequestID, "errorReason": "BlockedByClient"})
+				return
+			}
+			conn.Send(sessionID, "Fetch.continueRequest", map[string]any{"requestId": p.RequestID})
+		}()
 	case "Page.screencastFrame":
 		var p struct {
 			Data      string `json:"data"`
@@ -751,7 +816,15 @@ func (b *sharedBrowser) session(ctx context.Context, targetID string) (string, *
 	}
 	b.mu.Lock()
 	b.sessions[targetID] = r.SessionID
+	guard := b.netGuard
 	b.mu.Unlock()
+	if guard != nil {
+		// Intercept every request on this session (redirects, subresources,
+		// WebSocket handshakes) for the egress guard in onEvent.
+		_, _ = conn.Call(ctx, r.SessionID, "Fetch.enable", map[string]any{
+			"patterns": []map[string]any{{"urlPattern": "*"}},
+		})
+	}
 	return r.SessionID, conn, nil
 }
 
@@ -1388,4 +1461,23 @@ func (b *sharedBrowser) captchaLoop(conn *cdpConn) {
 			}
 		}
 	}
+}
+
+// decideBrowserRequest is the in-path egress decision for one browser
+// request. Local schemes that never leave the browser (data:, blob:,
+// about:) pass; everything else must satisfy the guard, and with no guard
+// installed this is only reached outside sandbox-required runs.
+func decideBrowserRequest(ctx context.Context, guard func(context.Context, string) error, rawURL string) error {
+	low := strings.ToLower(strings.TrimSpace(rawURL))
+	for _, local := range []string{"data:", "blob:", "about:"} {
+		if strings.HasPrefix(low, local) {
+			return nil
+		}
+	}
+	if guard == nil {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return guard(cctx, rawURL)
 }

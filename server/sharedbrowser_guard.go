@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -257,7 +258,24 @@ func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPSer
 	args := jsonStrSlice(m.Args)
 	proxy, caCertPath := browserMCPProxy(args, jsonStrMap(m.Env))
 	scope := browserProfileScope(ri)
-	if err := b.Ensure(ctx, scope, proxy, caCertPath, holder); err != nil {
+	if agent.SandboxRequired() {
+		// Egress is mandatory, not optional: without the controlled proxy
+		// the panel-hosted browser would reach the network directly,
+		// outside the task policy. Fail closed; no private fallback.
+		if err := requireBrowserEgress(proxy); err != nil {
+			logSharedBrowserFallback(err)
+			return m, false, nil
+		}
+		guard, guardID, err := browserNetGuard(ctx)
+		if err != nil {
+			logSharedBrowserFallback(err)
+			return m, false, nil
+		}
+		if err := b.EnsureWithNetGuard(ctx, scope, proxy, caCertPath, holder, guardID, guard); err != nil {
+			logSharedBrowserFallback(err)
+			return m, false, nil
+		}
+	} else if err := b.Ensure(ctx, scope, proxy, caCertPath, holder); err != nil {
 		logSharedBrowserFallback(err)
 		return m, false, nil
 	}
@@ -278,4 +296,39 @@ func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPSer
 // error, so a missing Chromium does not repeat on every agent run.
 func logSharedBrowserFallback(err error) {
 	logExecOnce("[browser] shared browser unavailable, agents fall back to a private headless browser: %v", err)
+}
+
+// requireBrowserEgress fails closed when a sandbox-required run has no
+// controlled egress proxy for the browser.
+func requireBrowserEgress(proxy string) error {
+	if strings.TrimSpace(proxy) == "" {
+		return errors.New("sandbox-required browser has no controlled egress proxy; refusing direct network access")
+	}
+	return nil
+}
+
+// browserNetGuard builds the per-request egress check from the task's
+// sandbox run info. Scope and deny rules are re-read on every request via
+// the run info callbacks, so operator approvals/revocations apply to
+// redirects and subresources mid-navigation, not only to the first URL.
+func browserNetGuard(ctx context.Context) (func(context.Context, string) error, string, error) {
+	info, ok := agent.SandboxRunInfoFromContext(ctx)
+	if !ok {
+		return nil, "", errors.New("sandbox-required browser has no task sandbox context")
+	}
+	guard := func(cctx context.Context, rawURL string) error {
+		fresh, err := agent.CurrentSandboxRunInfo(agent.WithSandboxRunInfo(cctx, info))
+		if err != nil {
+			return err
+		}
+		policy, err := sandbox.NewPanelEgressPolicy(fresh.TaskID, fresh.ScopeDomains, fresh.ScopeCIDRs, nil)
+		if err == nil {
+			err = policy.SetDeny(fresh.DenyRules)
+		}
+		if err != nil {
+			return fmt.Errorf("invalid task egress policy: %w", err)
+		}
+		return policy.CheckURL(cctx, rawURL)
+	}
+	return guard, "task-" + info.TaskID, nil
 }
