@@ -94,7 +94,7 @@ services:
       ARTEX_SHARED_BROWSER: ${ARTEX_SHARED_BROWSER:-}
       ARTEX_SHARED_BROWSER_LOCK_TIMEOUT: ${ARTEX_SHARED_BROWSER_LOCK_TIMEOUT:-}
       ARTEX_SHARED_BROWSER_NO_SANDBOX: ${ARTEX_SHARED_BROWSER_NO_SANDBOX:-}
-      # Hierarchical run budgets: unset or 0 = unlimited (no change). See README.
+      # Hierarchical run budgets: unset = finite defaults, "unlimited" opts out (no change). See README.
       ARTEX_TASK_BUDGET_TOKENS: ${ARTEX_TASK_BUDGET_TOKENS:-}
       ARTEX_TASK_BUDGET_TURNS: ${ARTEX_TASK_BUDGET_TURNS:-}
       ARTEX_INTENT_BUDGET_TOKENS: ${ARTEX_INTENT_BUDGET_TOKENS:-}
