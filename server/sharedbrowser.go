@@ -37,6 +37,11 @@ import (
 //
 // Security & policy:
 //   - Opt-in only (-shared-browser / ARTEX_SHARED_BROWSER=true; default off).
+//   - Chromium's own sandbox stays on by default on Linux. --no-sandbox is
+//     passed only on explicit operator opt-in (-shared-browser-no-sandbox /
+//     ARTEX_SHARED_BROWSER_NO_SANDBOX=true, for images without a setuid helper
+//     or user namespaces) or when the browser would run as root, which
+//     Chromium refuses to sandbox; either way a warning is logged, never silent.
 //   - Chromium runs as the executor identity (never root) and uses
 //     --remote-debugging-pipe on Unix so it binds no unauthenticated DevTools
 //     TCP port and writes no DevToolsActivePort file for agent Bash to read.
@@ -77,6 +82,11 @@ type sharedBrowserConfig struct {
 	// ask_operator hold keeps the browser before expiring automatically.
 	// Zero defaults to DefaultSharedBrowserLockTimeout (15m).
 	OperatorLockTimeout time.Duration
+	// NoSandbox is the operator's explicit opt-in to launch Chromium with
+	// --no-sandbox on Linux (image without a setuid helper / user namespaces).
+	// Default false: the Chromium sandbox stays on. Root also forces it, with
+	// a logged warning either way (sharedBrowserNoSandbox).
+	NoSandbox bool
 	// Now overrides the clock in tests; nil uses time.Now.
 	Now func() time.Time
 }
@@ -302,7 +312,36 @@ func findChromium() (string, error) {
 //     SPKI pin (--ignore-certificate-errors-spki-list) when caSPKI is non-empty.
 //   - Never passes anti-bot stealth flags (--disable-blink-features=AutomationControlled
 //     or --user-agent HeadlessChrome rewriting).
-func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string) []string {
+//
+// sharedBrowserNoSandbox decides whether Chromium gets --no-sandbox, and why.
+// The sandbox stays on wherever the platform allows it: only Linux ever gets
+// the flag, and there only on explicit operator opt-in or when the browser
+// would run as root (Chromium refuses to sandbox as root and exits). A
+// non-empty reason means the caller must log a warning: disabling the sandbox
+// is never silent.
+func sharedBrowserNoSandbox(goos string, optIn bool, euid int) (noSandbox bool, reason string) {
+	if goos != "linux" {
+		return false, ""
+	}
+	if optIn {
+		return true, "operator opt-in (-shared-browser-no-sandbox / ARTEX_SHARED_BROWSER_NO_SANDBOX=true)"
+	}
+	if euid == 0 {
+		return true, "the browser would run as root, which Chromium refuses to sandbox"
+	}
+	return false, ""
+}
+
+// browserEUID is the uid Chromium will run as: the executor identity when the
+// privilege drop is enabled, else the server's own effective uid.
+func (b *sharedBrowser) browserEUID() int {
+	if b.cfg.Priv.Enabled {
+		return int(b.cfg.Priv.UID)
+	}
+	return os.Geteuid()
+}
+
+func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string, noSandbox bool) []string {
 	args := []string{
 		"--headless=new", // a container has no display; the live view uses screencasts
 	}
@@ -322,9 +361,9 @@ func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string) []string {
 		"--disable-dev-shm-usage",
 		fmt.Sprintf("--window-size=%d,%d", sharedBrowserWidth, sharedBrowserHeight),
 	)
-	if goos == "linux" {
-		// The image has no setuid sandbox helper and no user namespaces for the
-		// executor; Playwright's own launches pass the same flag.
+	if goos == "linux" && noSandbox {
+		// Explicit opt-in or root only (sharedBrowserNoSandbox); the caller
+		// logs a warning. Default launches keep the Chromium sandbox on.
 		args = append(args, "--no-sandbox")
 	}
 	if proxy != "" {
@@ -418,7 +457,11 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 		return fmt.Errorf("browser profile: %w", err)
 	}
 
-	args := sharedBrowserArgs(profileDir, proxy, caSPKI, runtime.GOOS)
+	noSandbox, reason := sharedBrowserNoSandbox(runtime.GOOS, b.cfg.NoSandbox, b.browserEUID())
+	if noSandbox {
+		log.Printf("[browser] WARNING: Chromium sandbox DISABLED (--no-sandbox): %s; a renderer exploit is then contained only by the container and the executor uid", reason)
+	}
+	args := sharedBrowserArgs(profileDir, proxy, caSPKI, runtime.GOOS, noSandbox)
 	cmd := exec.Command(exe, args...)
 	cmd.Env = agentProcessEnv(b.cfg.Priv)
 	applyExecCredential(cmd, b.cfg.Priv) // after Env: runs as the executor, HOME in its home
@@ -447,7 +490,7 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	}
 	go b.watch(cmd, conn, exited)
 	go b.captchaLoop(conn)
-	log.Printf("[browser] shared browser up (scope %s, profile %s, pipe=%v)", scope, profileDir, sharedBrowserUsesPipe)
+	log.Printf("[browser] shared browser up (scope %s, profile %s, pipe=%v, chromium_sandbox=%v)", scope, profileDir, sharedBrowserUsesPipe, !noSandbox)
 	return nil
 }
 

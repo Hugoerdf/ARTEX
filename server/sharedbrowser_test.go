@@ -200,7 +200,7 @@ func TestSharedBrowserArgsHardening(t *testing.T) {
 		t.Fatal("missing CA file must return an error")
 	}
 
-	args := sharedBrowserArgs("/data/browser-profiles/task-7", "http://127.0.0.1:8788", spki, "linux")
+	args := sharedBrowserArgs("/data/browser-profiles/task-7", "http://127.0.0.1:8788", spki, "linux", false)
 	hasPipe := false
 	hasSPKI := false
 	for _, a := range args {
@@ -209,6 +209,9 @@ func TestSharedBrowserArgsHardening(t *testing.T) {
 		}
 		if a == "--ignore-certificate-errors-spki-list="+spki {
 			hasSPKI = true
+		}
+		if a == "--no-sandbox" {
+			t.Fatalf("default Linux launch must keep the Chromium sandbox on: %v", args)
 		}
 		if a == "--ignore-certificate-errors" {
 			t.Fatalf("forbidden --ignore-certificate-errors present in args: %v", args)
@@ -542,5 +545,45 @@ func TestPrepareSharedBrowserProfileDirRefusesSymlink(t *testing.T) {
 	}
 	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "secret-key-material" {
 		t.Fatalf("sensitive target was modified through child symlink: data=%q err=%v", data, err)
+	}
+}
+
+// TestSharedBrowserNoSandboxDecision: --no-sandbox only on explicit opt-in or
+// root, only on Linux, always with a warning reason; default keeps sandbox on.
+func TestSharedBrowserNoSandboxDecision(t *testing.T) {
+	cases := []struct {
+		name       string
+		goos       string
+		optIn      bool
+		euid       int
+		wantFlag   bool
+		wantReason bool
+	}{
+		{"linux default executor", "linux", false, 10001, false, false},
+		{"linux opt-in", "linux", true, 10001, true, true},
+		{"linux root", "linux", false, 0, true, true},
+		{"linux root opt-in", "linux", true, 0, true, true},
+		{"darwin default", "darwin", false, 501, false, false},
+		{"darwin opt-in ignored", "darwin", true, 501, false, false},
+		{"windows root ignored", "windows", false, 0, false, false},
+	}
+	for _, c := range cases {
+		noSandbox, reason := sharedBrowserNoSandbox(c.goos, c.optIn, c.euid)
+		if noSandbox != c.wantFlag {
+			t.Errorf("%s: noSandbox=%v, want %v", c.name, noSandbox, c.wantFlag)
+		}
+		if (reason != "") != c.wantReason {
+			t.Errorf("%s: reason=%q, wantReason=%v (disabling must never be silent)", c.name, reason, c.wantReason)
+		}
+		args := sharedBrowserArgs("/data/browser-profiles/task-7", "", "", c.goos, noSandbox)
+		has := false
+		for _, a := range args {
+			if a == "--no-sandbox" {
+				has = true
+			}
+		}
+		if has != c.wantFlag {
+			t.Errorf("%s: --no-sandbox in args=%v, want %v (%v)", c.name, has, c.wantFlag, args)
+		}
 	}
 }
