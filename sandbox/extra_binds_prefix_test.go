@@ -216,7 +216,7 @@ func TestEnsureTaskStoppedWorkerRestartCannotRedirectExtraBindViaWorkspaceSymlin
 	}
 
 	workspace := filepath.Join(wsRoot, "t1") + ":/workspace:rw"
-	wantBinds := []string{workspace, realKB + ":/mnt/extra/kb:ro"}
+	wantBinds := []string{workspace, filepath.Join(auditRoot, resolverDirName, workerResolverName) + ":/etc/resolv.conf:ro", realKB + ":/mnt/extra/kb:ro"}
 	mu.Lock()
 	gotBinds := append([]string(nil), workerBinds...)
 	mu.Unlock()
@@ -239,10 +239,12 @@ func TestEnsureTaskStoppedWorkerRestartCannotRedirectExtraBindViaWorkspaceSymlin
 		t.Fatalf("workerStarts = %d, want 2 (initial start + in-place restart)", workerStarts.Load())
 	}
 	// None of the container's extra binds target /workspace, so the symlink in
-	// /workspace cannot redirect any bind mount on restart.
+	// /workspace cannot redirect any bind mount on restart. The dead
+	// resolver bind (/etc/resolv.conf, controlled DNS) is the one fixed
+	// exception, sourced from the runner-only audit root.
 	for _, bind := range gotBinds[1:] {
 		target := strings.Split(strings.TrimSuffix(bind, ":ro"), ":")[1]
-		if !strings.HasPrefix(target, "/mnt/extra/") {
+		if target != "/etc/resolv.conf" && !strings.HasPrefix(target, "/mnt/extra/") {
 			t.Fatalf("extra bind %q targets %q outside /mnt/extra/", bind, target)
 		}
 	}
@@ -376,7 +378,7 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 	wg.Wait()
 
 	workspace := taskDir + ":/workspace:rw"
-	wantWorker := []string{workspace, realKB + ":/mnt/extra/kb:ro"}
+	wantWorker := []string{workspace, filepath.Join(auditRoot, resolverDirName, workerResolverName) + ":/etc/resolv.conf:ro", realKB + ":/mnt/extra/kb:ro"}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(createdWorkerBinds) != 2 {
@@ -390,7 +392,7 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 	if !mcpReadonlyRootfs {
 		t.Fatalf("MCP container must run with ReadonlyRootfs=true")
 	}
-	if wantMCP := []string{workspace}; !reflect.DeepEqual(mcpBinds, wantMCP) {
+	if wantMCP := []string{workspace, filepath.Join(auditRoot, resolverDirName, workerResolverName) + ":/etc/resolv.conf:ro"}; !reflect.DeepEqual(mcpBinds, wantMCP) {
 		t.Fatalf("MCP container Binds = %#v, want %#v", mcpBinds, wantMCP)
 	}
 }

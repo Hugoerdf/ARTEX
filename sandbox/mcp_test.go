@@ -90,7 +90,7 @@ func seedMCP(t *testing.T, b *DockerBackend) *taskContainers {
 }
 
 func fmtMCPHash(raw []byte) string {
-	return fmt.Sprintf("%x", sha256.Sum256(append(raw, egressTokenFingerprintPart("seed-token")...)))
+	return fmt.Sprintf("%x", sha256.Sum256(append(raw, egressTokenFingerprintPart("seed-token")+"|proxy=|dns="+controlledDNSVersion...)))
 }
 
 func TestMCPResetRemovesOnlyMCP(t *testing.T) {

@@ -15,7 +15,11 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 	root := t.TempDir()
 	b := NewDockerBackend(DockerConfig{WorkspaceRoot: root, AuditRoot: root})
 	labels := func(component string) map[string]string {
-		return map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "t1", LabelComponent: component}
+		m := map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "t1", LabelComponent: component}
+		if component == ComponentWorker {
+			m[labelControlledDNS] = controlledDNSVersion
+		}
+		return m
 	}
 	var proxyStarted, workerStarted, oldProxyRemoved atomic.Bool
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

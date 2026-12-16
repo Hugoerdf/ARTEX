@@ -130,8 +130,12 @@ func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name 
 	}
 	config, _ := json.Marshal(p)
 	// The token hash rides in the fingerprint: a rotated token recreates
-	// the MCP container, whose proxy URLs carry the old one.
-	fingerprint := fmt.Sprintf("%x", sha256.Sum256(append(config, egressTokenFingerprintPart(tc.egressToken)...)))
+	// the MCP container, whose proxy URLs carry the old one. The proxy
+	// address and controlled-DNS version ride too: the container pins the
+	// proxy name in /etc/hosts (its resolver is dead), so a proxy recreated
+	// on another address, or a pre-controlled-DNS container, is replaced.
+	fingerprint := fmt.Sprintf("%x", sha256.Sum256(append(config, egressTokenFingerprintPart(tc.egressToken)+
+		"|proxy="+tc.proxyAddr+"|dns="+controlledDNSVersion...)))
 	if m.id != "" {
 		if m.fingerprint == fingerprint && b.startContainer(ctx, m.id) == nil {
 			return m.id, nil
@@ -143,19 +147,29 @@ func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name 
 	}
 	proxy := ProxyName(tc.taskID)
 	env := mcpContainerEnv(proxy, tc.egressToken)
+	if err := b.writeWorkerResolverFile(); err != nil {
+		return "", fmt.Errorf("write worker resolver file: %w", err)
+	}
+	hostCfg := map[string]any{
+		"Init":           true, // reap orphaned MCP children; Docker owns container teardown
+		"ReadonlyRootfs": true, "CapDrop": []string{"ALL"}, "SecurityOpt": []string{"no-new-privileges:true"},
+		"PidsLimit": int64(256), "Memory": p.MemoryMiB << 20, "MemorySwap": p.MemoryMiB << 20, "NanoCpus": int64(2_000_000_000),
+		"NetworkMode": tc.netName,
+		"Binds":       []string{b.hostTaskDir(ctx, tc.taskID) + ":/workspace:rw", b.workerResolverBind(ctx)},
+		// Controlled DNS, as the worker: dead resolver, proxy name pinned.
+		"Dns": []string{"127.0.0.1"}, "DnsSearch": []string{}, "DnsOptions": []string{"ndots:1", "timeout:1", "attempts:1"},
+		"Tmpfs": map[string]string{"/tmp": "rw,noexec,nosuid,size=128m", "/home/exec": "rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0700"},
+	}
+	if tc.proxyAddr != "" {
+		hostCfg["ExtraHosts"] = []string{proxy + ":" + tc.proxyAddr}
+	}
 	// The bridge applies only the administrator's explicit process environment.
 	containerName := mcpContainerName(tc.taskID, name)
 	id, err := b.createContainer(ctx, containerName, map[string]any{
 		"Image": p.Image, "User": "10001:10001", "WorkingDir": "/workspace", "Env": env,
 		"Entrypoint": []string{MCPBridge}, "Cmd": append([]string{"--serve", name}, mcpPayloadArgs(config)...),
-		"Labels": map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: tc.taskID, LabelComponent: componentMCP, labelMCPName: name, labelMCPConfig: fingerprint},
-		"HostConfig": map[string]any{
-			"Init":           true, // reap orphaned MCP children; Docker owns container teardown
-			"ReadonlyRootfs": true, "CapDrop": []string{"ALL"}, "SecurityOpt": []string{"no-new-privileges:true"},
-			"PidsLimit": int64(256), "Memory": p.MemoryMiB << 20, "MemorySwap": p.MemoryMiB << 20, "NanoCpus": int64(2_000_000_000),
-			"NetworkMode": tc.netName, "Binds": []string{b.hostTaskDir(ctx, tc.taskID) + ":/workspace:rw"},
-			"Tmpfs": map[string]string{"/tmp": "rw,noexec,nosuid,size=128m", "/home/exec": "rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0700"},
-		},
+		"Labels":     map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: tc.taskID, LabelComponent: componentMCP, labelMCPName: name, labelMCPConfig: fingerprint},
+		"HostConfig": hostCfg,
 	})
 	if err != nil {
 		// Docker may have created the container before the response was lost.
