@@ -8,16 +8,23 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 )
 
-// Hierarchical run budgets (agent/budget.go), off unless an ARTEX_*_BUDGET_* env
-// var is set. Every helper here is a no-op when budgetFor returns nil.
+// Hierarchical run budgets (agent/budget.go), finite by default; a dimension
+// is uncapped only when the operator set it to "unlimited". Every helper here
+// is a no-op when budgetFor returns nil (all dimensions unlimited).
 
 // budgetFor returns the task's budget ledger, created on first use from the env;
-// nil when no budget is configured (passthrough).
+// nil only when every dimension is explicitly unlimited. Invalid env config
+// fails closed on the finite defaults (startup also rejects it, cmd/artex).
 func (e *Engine) budgetFor(taskID string) *agent.BudgetLedger {
 	if v, ok := e.budgets.Load(taskID); ok {
 		return v.(*agent.BudgetLedger)
 	}
-	created := agent.NewBudgetLedger(agent.BudgetsFromEnv())
+	taskBudget, intentBudget, err := agent.BudgetsFromEnv()
+	if err != nil {
+		log.Printf("[budget] invalid budget configuration, using finite defaults: %v", err)
+		taskBudget, intentBudget = agent.DefaultBudgets()
+	}
+	created := agent.NewBudgetLedger(taskBudget, intentBudget)
 	e.seedBudget(taskID, created)
 	v, loaded := e.budgets.LoadOrStore(taskID, created)
 	if loaded {
