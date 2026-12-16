@@ -120,6 +120,7 @@ func run() int {
 		// Opt-in shared Chromium for live view and operator take-over in the web UI.
 		// Disabled by default so each agent run keeps its own private headless browser.
 		sharedBrowser            = flag.Bool("shared-browser", envBool("ARTEX_SHARED_BROWSER", false), "opt-in: run a shared browser with live view and operator take-over in the web UI; default false gives each agent run a private headless browser (env ARTEX_SHARED_BROWSER)")
+		sharedBrowserNoSandbox   = flag.Bool("shared-browser-no-sandbox", envBool("ARTEX_SHARED_BROWSER_NO_SANDBOX", false), "opt-in: launch the shared Chromium with --no-sandbox on Linux (only for images without a setuid sandbox helper or user namespaces); default keeps the Chromium sandbox on, root forces it with a logged warning (env ARTEX_SHARED_BROWSER_NO_SANDBOX)")
 		sharedBrowserLockTimeout = flag.Duration("shared-browser-lock-timeout", envDuration("ARTEX_SHARED_BROWSER_LOCK_TIMEOUT", server.DefaultSharedBrowserLockTimeout), "how long an idle operator take-over or ask_operator hold keeps the shared browser before automatically expiring (env ARTEX_SHARED_BROWSER_LOCK_TIMEOUT)")
 		// Development escape of the isolation self-test, off by default (prefer ARTEX_ALLOW_UNISOLATED=1).
 		devNoIsolation = flag.Bool(server.DevNoIsolationFlag, false, "DEVELOPMENT ONLY: start even when the agent isolation self-test fails (legacy alias for ARTEX_ALLOW_UNISOLATED=1); agent processes and file tools may then read the server's keys, config and database credentials")
@@ -332,7 +333,7 @@ func run() int {
 		server.LogSandboxOffBanner()
 	}
 
-	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout), server.WithSandbox(sandboxClient, sandboxCfg.Mode))
+	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout), server.WithSharedBrowserNoSandbox(*sharedBrowserNoSandbox), server.WithSandbox(sandboxClient, sandboxCfg.Mode))
 	// ReadTimeout bounds how long the request headers and body may take to arrive.
 	// It does not limit how long a handler runs, so an event stream stays open.
 	// WriteTimeout is left unset: a write deadline would cut that stream.

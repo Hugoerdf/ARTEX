@@ -110,6 +110,14 @@ func WithSharedBrowserLockTimeout(d time.Duration) Option {
 	}
 }
 
+// WithSharedBrowserNoSandbox is the operator's explicit opt-in to launch the
+// shared Chromium with --no-sandbox on Linux (images without a setuid sandbox
+// helper or user namespaces). Default off: the Chromium sandbox stays on;
+// root forces the flag with a logged warning (sharedBrowserNoSandbox).
+func WithSharedBrowserNoSandbox(on bool) Option {
+	return func(s *Server) { s.sharedBrowserNoSandbox = on }
+}
+
 // WithExecPrivilege sets the identity agent processes run under. The binary passes the
 // result of ResolveExecPrivilege; tests and other callers keep the zero value.
 func WithExecPrivilege(p ExecPrivilege) Option {
