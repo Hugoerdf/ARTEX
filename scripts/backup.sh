@@ -3,13 +3,24 @@
 # with rotation.
 #
 # Usage:
-#   scripts/backup.sh [--with-data] [--keep N] [--output-dir DIR]
+#   scripts/backup.sh [--with-data] [--quiesce] [--keep N] [--output-dir DIR]
 #
 #   --with-data    also archive the bind-mounted data/ directory (worker
 #                  artifacts, evidence, skills state) as a tar.gz
-#   --keep N       number of db dumps to keep (default 14; keys and data
-#                  archives rotate to the same count)
+#   --quiesce      stop the artex service for the dump + archives and start
+#                  it again afterwards, so the database and the filesystem
+#                  are captured at one point in time (no restored row can
+#                  reference a file written after the data archive). Without
+#                  it, pg_dump is still transactionally consistent, but data/
+#                  may drift from the dump.
+#   --keep N       number of db dumps to keep (default 14; keys, data and
+#                  manifest files rotate to the same count)
 #   --output-dir   where to write (default backups/, relative to the repo root)
+#
+# Every run also writes artex-manifest-<ts>.txt: format version, creation
+# time, quiesced or not, the schema migration version when readable, and a
+# SHA-256 + size per artifact. scripts/restore.sh verifies a backup set
+# against its manifest before touching anything.
 #
 # keys/ (secret.key, jwt.key) is always archived alongside the dump: stored
 # secrets are encrypted with keys/secret.key, so a dump without it cannot
@@ -21,7 +32,8 @@
 # database dump. Treat the output directory as secret material.
 #
 # The database dump runs inside the postgres compose service, so no psql client
-# is needed on the host. Restore into an empty database, and restore keys/
+# is needed on the host. Restore with scripts/restore.sh, which verifies the
+# manifest first; manually: restore into an empty database, and restore keys/
 # before starting ARTEX against the restored dump:
 #   gunzip -c backups/artex-db-<ts>.sql.gz | docker compose exec -T postgres \
 #     sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
@@ -29,16 +41,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage() { sed -n '2,28p' "$0" | sed -E 's/^# ?//'; }
+usage() { sed -n '2,40p' "$0" | sed -E 's/^# ?//'; }
 
 KEEP=14
 OUTPUT_DIR="backups"
 WITH_DATA=0
+QUIESCE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --keep) KEEP="${2:?}"; shift 2 ;;
     --output-dir) OUTPUT_DIR="${2:?}"; shift 2 ;;
     --with-data) WITH_DATA=1; shift ;;
+    --quiesce) QUIESCE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -66,7 +80,8 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 DB_OUT="$OUTPUT_DIR/artex-db-$TS.sql.gz"
 KEYS_OUT="$OUTPUT_DIR/artex-keys-$TS.tar.gz"
 DATA_OUT="$OUTPUT_DIR/artex-data-$TS.tar.gz"
-for out in "$DB_OUT" "$KEYS_OUT" "$DATA_OUT"; do
+MANIFEST_OUT="$OUTPUT_DIR/artex-manifest-$TS.txt"
+for out in "$DB_OUT" "$KEYS_OUT" "$DATA_OUT" "$MANIFEST_OUT"; do
   if [ -e "$out" ]; then
     echo "refusing to overwrite $out" >&2
     exit 1
@@ -96,6 +111,27 @@ detect_compose() {
   return 1
 }
 detect_compose || { echo "Compose v2 ('docker compose' or standalone 'docker-compose' v2) not found" >&2; exit 1; }
+
+# Quiescence: stop the app (not postgres) so no row or file changes between
+# the dump and the data archive. The trap restarts it on every exit path,
+# including failures, but only if the stop actually happened.
+QUIESCED=0
+if [ "$QUIESCE" -eq 1 ]; then
+  if "${COMPOSE_CMD[@]}" stop artex >/dev/null; then
+    QUIESCED=1
+    trap '"${COMPOSE_CMD[@]}" start artex >/dev/null 2>&1 || echo "warning: failed to restart artex after backup; start it manually" >&2' EXIT
+    echo "quiesced: artex stopped for a consistent capture"
+  else
+    echo "quiesce requested but stopping artex failed; refusing a capture that claims consistency it does not have" >&2
+    exit 1
+  fi
+fi
+
+# Schema migration version for the manifest, best effort: an unreadable or
+# absent schema_migrations records "unknown", never a guessed number.
+MIGRATION_VERSION=$("${COMPOSE_CMD[@]}" exec -T postgres psql -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" -tAc \
+  'SELECT COALESCE(max(version)::text, $$unknown$$) FROM schema_migrations' 2>/dev/null | tr -d '[:space:]' || true)
+case "$MIGRATION_VERSION" in (*[!0-9]*|'') MIGRATION_VERSION=unknown ;; esac
 
 if ! "${COMPOSE_CMD[@]}" exec -T postgres pg_dump -U "$PGUSER_NAME" "$PGDATABASE_NAME" | gzip > "$DB_OUT"; then
   rm -f "$DB_OUT"
@@ -157,6 +193,27 @@ if [ "$WITH_DATA" -eq 1 ]; then
   echo "wrote $DATA_OUT ($(du -h "$DATA_OUT" | cut -f1))"
 fi
 
+# Manifest last, over the finished artifacts: restore.sh trusts nothing that
+# is not listed here with a matching SHA-256. Basenames only, so a backup set
+# can move directories. No secret values, only hashes and sizes.
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1;
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+{
+  echo "format=1"
+  echo "created_at=$TS"
+  echo "quiesced=$QUIESCED"
+  echo "with_data=$WITH_DATA"
+  echo "migration_version=$MIGRATION_VERSION"
+  for f in "$DB_OUT" "$KEYS_OUT" "$DATA_OUT"; do
+    [ -f "$f" ] || continue
+    echo "artifact=$(basename "$f") sha256=$(sha256_of "$f") size=$(wc -c < "$f" | tr -d ' ')"
+  done
+} > "$MANIFEST_OUT"
+chmod 600 "$MANIFEST_OUT"
+echo "wrote $MANIFEST_OUT"
+
 prune() {
   # || true: a glob with no matches (e.g. no keys archive) is not an error.
   { ls -1t "$OUTPUT_DIR"/$1 2>/dev/null || true; } | tail -n +$((KEEP + 1)) | while IFS= read -r old; do
@@ -166,5 +223,6 @@ prune() {
 }
 prune 'artex-db-*.sql.gz'
 prune 'artex-keys-*.tar.gz'
+prune 'artex-manifest-*.txt'
 [ "$WITH_DATA" -eq 1 ] && prune 'artex-data-*.tar.gz'
 echo "backup complete ($KEEP newest kept)"

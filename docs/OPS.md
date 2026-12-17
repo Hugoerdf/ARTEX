@@ -55,11 +55,38 @@ and are edited in **System → LLM / Settings / Notify**, not in `config.json`.
 ## 3. Backup and restore
 
 ```bash
-scripts/backup.sh                       # database dump only, 14 rotations
+scripts/backup.sh                       # database dump + keys, 14 rotations
 scripts/backup.sh --with-data --keep 30 # also archive the data/ bind mount
+scripts/backup.sh --with-data --quiesce # stop artex during capture (consistent DB+files)
 ```
 
-The dump runs inside the `postgres` compose service, so no host `psql` is needed. Restore into an empty database:
+Every run writes `backups/artex-manifest-<ts>.txt` (format, creation time,
+quiesced or not, schema migration version, SHA-256 + size per artifact).
+Artifacts are mode 0600 and contain the secret key plus a full dump: treat
+the backup directory as secret material and protect it at rest accordingly
+(encrypted volume or equivalent); no key material is ever written to logs.
+
+Restore verifies the manifest before touching anything and fails closed on
+tampered, missing, corrupt or loose-permission artifacts:
+
+```bash
+scripts/restore.sh --manifest backups/artex-manifest-<ts>.txt --verify-only
+scripts/restore.sh --manifest backups/artex-manifest-<ts>.txt --restore-db
+```
+
+`--restore-db` loads the dump in a single transaction with `ON_ERROR_STOP`
+(a failed load rolls back) and refuses a non-empty target database without
+`--force-db`. Client/server version skew is tolerated for the header lines
+only newer `pg_dump` emits (`SET transaction_timeout`, `\restrict` /
+`\unrestrict`): restore filters exactly those from the load stream so an
+older server (e.g. PostgreSQL 16) accepts a dump taken with a newer client,
+without modifying the artifact or its manifest checksum. Any other unknown
+parameter still fails the load loudly. Prefer matching `pg_dump`/`psql`
+client and server major versions when you can; the filter is a safety net,
+not a version-downgrade path. An existing `keys/` or `data/` is never replaced without
+`--force`, and then only moved aside to `<name>.pre-restore-<ts>`. Restore
+`keys/` before starting ARTEX against the restored dump: startup key-checks
+every sealed column and refuses a wrong or missing key. Manual equivalent:
 
 ```bash
 gunzip -c backups/artex-db-<ts>.sql.gz | docker compose exec -T postgres \
