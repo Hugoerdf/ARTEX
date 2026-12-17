@@ -215,7 +215,11 @@ func (w *workRoot) readFile(rel string) ([]byte, error) {
 	if err := checkOpened(f); err != nil {
 		return nil, err
 	}
-	return io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, (16<<20)+1))
+	if err == nil && len(data) > 16<<20 {
+		return nil, fmt.Errorf("file exceeds the %d MiB read limit; use Bash to inspect it in parts", 16)
+	}
+	return data, err
 }
 
 // writeFile replaces the contents of rel, creating it when missing. The checks run

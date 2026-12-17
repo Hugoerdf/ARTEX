@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -122,6 +123,9 @@ func buildBackend() (sandbox.Backend, error) {
 }
 
 func main() {
+	// A runtime fatal (concurrent map, deadlock) cannot be recovered; make
+	// sure its full stack reaches the log for diagnosis (#1191).
+	debug.SetTraceback("all")
 	token := strings.TrimSpace(os.Getenv(sandbox.EnvRunnerToken))
 	if token == "" {
 		log.Fatalf("[runner] %s is required (refusing to start unauthenticated)", sandbox.EnvRunnerToken)

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"runtime/debug"
 	"strings"
 )
 
@@ -54,8 +55,22 @@ func NewRunnerServer(token, version string, backend Backend) (*RunnerServer, err
 	return rs, nil
 }
 
-// Handler returns the HTTP handler for artex-runner.
-func (rs *RunnerServer) Handler() http.Handler { return rs.mux }
+// Handler returns the HTTP handler for artex-runner. A panic in a handler
+// is recovered with a diagnostic log (method, path, task id, stack) and a
+// 500, instead of net/http silently dropping the connection; a runtime
+// fatal still kills the process, but GOTRACEBACK (set by the entrypoint)
+// makes its stack land in the same log.
+func (rs *RunnerServer) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[runner] PANIC %s %s task=%s: %v\n%s", r.Method, r.URL.Path, r.PathValue("id"), rec, debug.Stack())
+				http.Error(w, "internal runner error", http.StatusInternalServerError)
+			}
+		}()
+		rs.mux.ServeHTTP(w, r)
+	})
+}
 
 func (rs *RunnerServer) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

@@ -1653,7 +1653,17 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// intent over. This run's result is void and the intent state is not ours to
 	// write (the fence would reject every write below).
 	if errors.Is(workCause, agent.AbortWorkClaimLost) {
-		log.Printf("[worker %s] task %s intent #%d claim lost to another worker, result discarded", name, t.ID, intent.ID)
+		// The intent state belongs to the new claimer and must not be
+		// overwritten, but this run's outcome is not discarded: record it
+		// as activity so facts/findings it already wrote stay attributable
+		// and the planner can see the work happened (#1195).
+		log.Printf("[worker %s] task %s intent #%d claim lost to another worker, result preserved as activity", name, t.ID, intent.ID)
+		e.emitActivity(t, db.Activity{
+			NodeID: &intent.ID, Worker: name, Kind: "result", IsError: err != nil,
+			Summary: fmt.Sprintf("(claim lost to another worker; this run ended reason=%s facts=%d findings=%d, intent state left to the new claimer)", reason, wrote.Facts, wrote.Findings),
+		})
+		e.touch(t.ID)
+		t.Notify()
 		return true
 	}
 	if errors.Is(err, agent.ErrSweepLoopDetected) || errors.Is(workCause, agent.ErrSweepLoopDetected) {

@@ -182,7 +182,11 @@ func withPromptCacheKey(req *http.Request, sid string) (*http.Request, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(body)
+	data, err := io.ReadAll(io.LimitReader(body, (64<<20)+1))
+	if err == nil && len(data) > 64<<20 {
+		_ = body.Close()
+		return nil, fmt.Errorf("cache affinity request body too large")
+	}
 	_ = body.Close()
 	if err != nil {
 		return nil, err
