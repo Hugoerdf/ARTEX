@@ -628,3 +628,56 @@ func TestDecideBrowserRequestInPath(t *testing.T) {
 		}
 	}
 }
+
+// TestCDPTokenExpiryAndHashStorage: tokens are stored hashed, expire after
+// idle TTL, and an expired token cannot open a session.
+func TestCDPTokenExpiryAndHashStorage(t *testing.T) {
+	b := newSharedBrowser(context.Background(), sharedBrowserConfig{})
+	c2pR, c2pW := io.Pipe()
+	p2cR, p2cW := io.Pipe()
+	go func() { _, _ = io.Copy(c2pW, p2cR) }()
+	b.conn = newPipeCDP(p2cW, c2pR, nil)
+	defer b.conn.Close()
+	ep, revoke, err := b.IssueMCPEndpoint("t1/i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer revoke()
+	defer b.cdpProxy.Close()
+	for k := range b.cdpProxy.tokens {
+		if len(k) != 64 || strings.Contains(ep, k) {
+			t.Fatalf("token stored unhashed or leaked: %q", k)
+		}
+	}
+	// Age the token past idle TTL: session must be refused.
+	b.cdpProxy.mu.Lock()
+	for _, st := range b.cdpProxy.tokens {
+		st.lastUsed = time.Now().Add(-cdpTokenIdleTTL - time.Minute)
+	}
+	b.cdpProxy.mu.Unlock()
+	if _, resp, err := websocket.DefaultDialer.Dial(ep, nil); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired token dial: err=%v resp=%v, want 401", err, resp)
+	}
+}
+
+// TestBrowserMCPPrivilegeSeparation: distinct identity required in
+// sandbox-required mode, identical uid refused, distinct accepted.
+func TestBrowserMCPPrivilegeSeparation(t *testing.T) {
+	priv := ExecPrivilege{Enabled: true, UID: DefaultExecUID, GID: DefaultExecGID}
+	t.Setenv("ARTEX_BROWSER_MCP_UID", "")
+	t.Setenv("ARTEX_BROWSER_MCP_GID", "")
+	if _, err := browserMCPPrivilege(priv); err != nil {
+		t.Fatalf("outside required mode: %v", err)
+	}
+	t.Setenv("ARTEX_BROWSER_MCP_UID", "10001")
+	t.Setenv("ARTEX_BROWSER_MCP_GID", "10001")
+	if _, err := browserMCPPrivilege(priv); err == nil {
+		t.Fatal("identical uid accepted")
+	}
+	t.Setenv("ARTEX_BROWSER_MCP_UID", "10002")
+	t.Setenv("ARTEX_BROWSER_MCP_GID", "10002")
+	got, err := browserMCPPrivilege(priv)
+	if err != nil || got.UID != 10002 {
+		t.Fatalf("distinct uid: %+v err=%v", got, err)
+	}
+}

@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -24,12 +25,22 @@ import (
 //
 // The token reaches playwright-mcp via PLAYWRIGHT_MCP_CDP_ENDPOINT in its
 // env, never argv: /proc/<pid>/cmdline is world-readable, environ owner-only.
-// Residual risk: same-UID agent processes can still read environ. Mitigations: Chromium
+// Identity separation: in sandbox-required mode the browser MCP must run
+// under a distinct uid (ARTEX_BROWSER_MCP_UID/GID, see browserMCPPrivilege),
+// so executor-identity Bash cannot read its environ. Tokens are stored only
+// as SHA-256 hashes and expire after cdpTokenIdleTTL without use. Chromium
 // itself exposes no TCP port on Unix (--remote-debugging-pipe), tokens are
 // revoked immediately when the run ends, and this proxy re-checks token
 // validity, operator hold (operatorActiveLocked), and active lease on every
 // HTTP request and every WebSocket message so operator take-over cannot be
 // bypassed even if the token is read.
+const cdpTokenIdleTTL = 30 * time.Minute
+
+type cdpToken struct {
+	holder   string
+	lastUsed time.Time
+}
+
 type cdpProxy struct {
 	b        *sharedBrowser
 	ln       net.Listener
@@ -38,7 +49,8 @@ type cdpProxy struct {
 	upgrader websocket.Upgrader
 
 	mu     sync.Mutex
-	tokens map[string]string // token -> holder
+	tokens map[string]*cdpToken // sha256(token) hex -> token state
+	now    func() time.Time
 }
 
 func newCDPProxy(b *sharedBrowser) (*cdpProxy, error) {
@@ -50,7 +62,8 @@ func newCDPProxy(b *sharedBrowser) (*cdpProxy, error) {
 		b:      b,
 		ln:     ln,
 		addr:   ln.Addr().String(),
-		tokens: map[string]string{},
+		tokens: map[string]*cdpToken{},
+		now:    time.Now,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1 << 16,
 			WriteBufferSize: 1 << 16,
@@ -70,7 +83,7 @@ func (p *cdpProxy) Close() {
 		return
 	}
 	p.mu.Lock()
-	p.tokens = map[string]string{}
+	p.tokens = map[string]*cdpToken{}
 	p.mu.Unlock()
 	_ = p.srv.Close()
 }
@@ -80,7 +93,7 @@ func (p *cdpProxy) IssueToken(holder string) (token string, endpoint string, rev
 	_, _ = rand.Read(raw[:])
 	token = hex.EncodeToString(raw[:])
 	p.mu.Lock()
-	p.tokens[token] = holder
+	p.tokens[cdpTokenHash(token)] = &cdpToken{holder: holder, lastUsed: p.now()}
 	p.mu.Unlock()
 	endpoint = fmt.Sprintf("ws://%s/cdp/%s/devtools/browser", p.addr, token)
 	return token, endpoint, func() { p.RevokeToken(token) }
@@ -91,7 +104,7 @@ func (p *cdpProxy) RevokeToken(token string) {
 		return
 	}
 	p.mu.Lock()
-	delete(p.tokens, token)
+	delete(p.tokens, cdpTokenHash(token))
 	p.mu.Unlock()
 }
 
@@ -116,18 +129,21 @@ func (p *cdpProxy) authenticate(r *http.Request) (token, holder, restPath string
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var matchedHolder string
-	matched := false
-	for k, h := range p.tokens {
-		if len(k) == len(token) && subtle.ConstantTimeCompare([]byte(k), []byte(token)) == 1 {
-			matchedHolder = h
-			matched = true
+	hash := cdpTokenHash(token)
+	var matched *cdpToken
+	for k, st := range p.tokens {
+		if subtle.ConstantTimeCompare([]byte(k), []byte(hash)) == 1 {
+			matched = st
 		}
 	}
-	if !matched {
+	if matched == nil || p.now().Sub(matched.lastUsed) > cdpTokenIdleTTL {
+		if matched != nil {
+			delete(p.tokens, hash) // expired: revoke on sight
+		}
 		return "", "", "", false
 	}
-	return token, matchedHolder, restPath, true
+	matched.lastUsed = p.now()
+	return token, matched.holder, restPath, true
 }
 
 func (p *cdpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -225,7 +241,13 @@ func (p *cdpProxy) handleWS(w http.ResponseWriter, r *http.Request, token, holde
 		}
 		// Re-check token validity and operator lock on every message.
 		p.mu.Lock()
-		_, stillValid := p.tokens[token]
+		st, stillValid := p.tokens[cdpTokenHash(token)]
+		if stillValid && p.now().Sub(st.lastUsed) > cdpTokenIdleTTL {
+			delete(p.tokens, cdpTokenHash(token))
+			stillValid = false
+		} else if stillValid {
+			st.lastUsed = p.now()
+		}
 		p.mu.Unlock()
 		if !stillValid {
 			return
@@ -247,4 +269,9 @@ func (p *cdpProxy) handleWS(w http.ResponseWriter, r *http.Request, token, holde
 			}
 		}
 	}
+}
+
+func cdpTokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
 }
