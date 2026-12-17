@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"strconv"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -63,7 +65,39 @@ func connectPreparedSharedBrowserMCP(ctx context.Context, m *db.MCPServer, priv 
 	if !isPreparedSharedBrowserMCP(m) {
 		return nil, fmt.Errorf("refusing to start a panel shared-browser MCP without its authenticated loopback CDP endpoint")
 	}
-	return connectLocalStdioMCP(ctx, m, priv)
+	bpriv, err := browserMCPPrivilege(priv)
+	if err != nil {
+		return nil, err
+	}
+	return connectLocalStdioMCP(ctx, m, bpriv)
+}
+
+// browserMCPPrivilege separates the browser MCP identity from the executor
+// identity agent Bash runs under, so Bash cannot read the CDP token from the
+// MCP child's environ (/proc/<pid>/environ is owner-only). The operator sets
+// ARTEX_BROWSER_MCP_UID/GID to a distinct unprivileged id. In
+// sandbox-required mode with privilege drop enabled, a missing or identical
+// identity fails closed; outside it, the executor identity is kept.
+func browserMCPPrivilege(priv ExecPrivilege) (ExecPrivilege, error) {
+	uidS, gidS := os.Getenv("ARTEX_BROWSER_MCP_UID"), os.Getenv("ARTEX_BROWSER_MCP_GID")
+	if uidS == "" && gidS == "" {
+		if agent.SandboxRequired() && priv.Enabled {
+			return ExecPrivilege{}, fmt.Errorf("sandbox-required shared browser needs ARTEX_BROWSER_MCP_UID/GID distinct from the executor identity, so agent Bash cannot read the CDP token")
+		}
+		return priv, nil
+	}
+	uid, errU := strconv.Atoi(uidS)
+	gid, errG := strconv.Atoi(gidS)
+	if errU != nil || errG != nil || uid <= 0 || gid <= 0 {
+		return ExecPrivilege{}, fmt.Errorf("ARTEX_BROWSER_MCP_UID/GID must name an unprivileged id (got uid %q, gid %q)", uidS, gidS)
+	}
+	if priv.Enabled && uint32(uid) == priv.UID {
+		return ExecPrivilege{}, fmt.Errorf("ARTEX_BROWSER_MCP_UID must differ from the executor uid %d", priv.UID)
+	}
+	if !priv.Enabled {
+		return priv, nil // server cannot drop; identity separation unavailable
+	}
+	return ExecPrivilege{Enabled: true, UID: uint32(uid), GID: uint32(gid), ScriptDir: priv.ScriptDir}, nil
 }
 
 // connectLocalStdioMCP starts an explicitly selected stdio MCP under the
