@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -166,8 +168,16 @@ func TestBackupRestoreRoundTripDecrypts(t *testing.T) {
 	targetDSN := targetURL.String()
 
 	restoreStart := time.Now()
+	// Same tolerant stream as scripts/restore.sh: pg_dump newer than the
+	// server (CI: PG17+ client, PG16 server) emits header lines the server
+	// rejects under ON_ERROR_STOP (SET transaction_timeout,
+	// \restrict/\unrestrict). Filter exactly those from the stream fed to
+	// psql -- the dump artifact stays untouched -- so this round trip
+	// proves the real restore path instead of a client/server version
+	// accident. Unknown SETs and real errors still fail the load.
 	load := exec.Command(psql, targetDSN, "-X", "-q", "-v", "ON_ERROR_STOP=1",
-		"--single-transaction", "-f", dumpPath)
+		"--single-transaction")
+	load.Stdin = bytes.NewReader(filterNewerPgDumpLines(dump))
 	if out, err := load.CombinedOutput(); err != nil {
 		t.Fatalf("psql restore: %v\n%s", err, out)
 	}
@@ -270,5 +280,85 @@ func TestBackupRestoreRoundTripDecrypts(t *testing.T) {
 	}
 	if prof, err := dst.ProfileByID(profileID); err != nil || prof.APIKey != apiKeyPlain {
 		t.Fatalf("restored install not readable after negative cases: %v", err)
+	}
+}
+
+var (
+	reSetTransactionTimeout = regexp.MustCompile(`^SET\s+transaction_timeout\s*=`)
+	reRestrict              = regexp.MustCompile(`^\\restrict(\s|$)`)
+	reUnrestrict            = regexp.MustCompile(`^\\unrestrict(\s|$)`)
+	reHeaderSet             = regexp.MustCompile(`^SET\s`)
+	reSetConfig             = regexp.MustCompile(`^SELECT\s+pg_catalog\.set_config\(`)
+	reCopyStdin             = regexp.MustCompile(`^COPY\s.*\sFROM\s+stdin;`)
+)
+
+// filterNewerPgDumpLines mirrors filter_dump_stream in scripts/restore.sh:
+// drop only the allowlisted newer-pg_dump header lines (SET
+// transaction_timeout and \restrict before the first real instruction,
+// \unrestrict as a whole line outside COPY data). Everything else passes
+// through byte-identical, so data rows that merely mention
+// transaction_timeout and unknown SET parameters survive -- the latter
+// still fail under ON_ERROR_STOP, as they should.
+func filterNewerPgDumpLines(dump []byte) []byte {
+	var out bytes.Buffer
+	header, copyData := true, false
+	for _, line := range strings.SplitAfter(string(dump), "\n") {
+		trimmed := strings.TrimRight(line, "\r\n")
+		if copyData {
+			out.WriteString(line)
+			if trimmed == `\.` {
+				copyData = false
+			}
+			continue
+		}
+		if header && (reSetTransactionTimeout.MatchString(trimmed) ||
+			reRestrict.MatchString(trimmed)) {
+			continue
+		}
+		if header && strings.TrimSpace(trimmed) != "" &&
+			!strings.HasPrefix(trimmed, "--") &&
+			!reHeaderSet.MatchString(trimmed) &&
+			!reSetConfig.MatchString(trimmed) {
+			header = false
+		}
+		if !header && reUnrestrict.MatchString(trimmed) {
+			continue
+		}
+		if reCopyStdin.MatchString(trimmed) {
+			copyData = true
+		}
+		out.WriteString(line)
+	}
+	return out.Bytes()
+}
+
+func TestFilterNewerPgDumpLines(t *testing.T) {
+	dump := "--\n-- PostgreSQL database dump\n--\n" +
+		"\\restrict abc123\n" +
+		"SET statement_timeout = 0;\n" +
+		"SET transaction_timeout = 0;\n" +
+		"SET totally_unknown_param = 1;\n" +
+		"SELECT pg_catalog.set_config('search_path', '', false);\n" +
+		"CREATE TABLE t (v text);\n" +
+		"INSERT INTO t VALUES ('SET transaction_timeout = 0;');\n" +
+		"COPY t (v) FROM stdin;\n" +
+		"\\unrestrict not-a-meta-command\n" +
+		"\\.\n" +
+		"\\unrestrict abc123\n"
+	got := string(filterNewerPgDumpLines([]byte(dump)))
+	for _, gone := range []string{"\\restrict abc123", "SET transaction_timeout = 0;\nSET totally", "\\unrestrict abc123"} {
+		if strings.Contains(got, gone) {
+			t.Fatalf("allowlisted line survived filter: %q in:\n%s", gone, got)
+		}
+	}
+	for _, kept := range []string{
+		"SET statement_timeout = 0;",
+		"SET totally_unknown_param = 1;",
+		"INSERT INTO t VALUES ('SET transaction_timeout = 0;');",
+		"\\unrestrict not-a-meta-command",
+	} {
+		if !strings.Contains(got, kept) {
+			t.Fatalf("line must survive filter: %q missing from:\n%s", kept, got)
+		}
 	}
 }

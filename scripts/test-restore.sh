@@ -19,6 +19,10 @@ cat > "$TMP/bin/docker" <<'EOF'
 if [ "$1 $2" = "compose version" ]; then echo "Docker Compose version v2.0.0"; exit 0; fi
 # psql migration-version probe: answer like an empty schema_migrations.
 case "$*" in *schema_migrations*) echo "unknown"; exit 0 ;; esac
+# restore.sh target probe: answer like an empty database.
+case "$*" in *pg_tables*) echo "0"; exit 0 ;; esac
+# restore.sh database load: capture the exact stream psql would receive.
+case "$*" in *ON_ERROR_STOP*) cat > "${FAKE_LOAD_CAPTURE:-/dev/null}"; exit 0 ;; esac
 cat "$FAKE_DUMP"
 EOF
 chmod +x "$TMP/bin/docker"
@@ -151,5 +155,65 @@ if (cd "$SRC" && env -u ARTEX_SECRET_KEY bash scripts/restore.sh \
   fail "encrypted dump without key material restored"
 fi
 grep -q 'encrypted secrets' "$TMP/t8.log" || fail "missing key material not identified"
+
+# 9. Dump from a newer pg_dump than the server: header SET
+#    transaction_timeout and \restrict/\unrestrict are filtered from the
+#    load stream only. The artifact stays byte-identical (manifest
+#    checksums keep meaning), while an unknown SET and data lines that
+#    merely mention transaction_timeout reach psql untouched -- unknown
+#    parameters must still fail under ON_ERROR_STOP, never be masked.
+SRC2="$TMP/src2"
+mkdir -p "$SRC2/scripts" "$SRC2/keys"
+cp "$ROOT/scripts/backup.sh" "$ROOT/scripts/restore.sh" "$SRC2/scripts/"
+printf 'secret-canary\n' > "$SRC2/keys/secret.key"
+printf 'jwt-canary\n' > "$SRC2/keys/jwt.key"
+chmod 600 "$SRC2/keys/secret.key" "$SRC2/keys/jwt.key"
+cat > "$SRC2/dump.sql" <<'SQL'
+--
+-- PostgreSQL database dump
+--
+\restrict abc123
+SET statement_timeout = 0;
+SET transaction_timeout = 0;
+SET totally_unknown_param = 1;
+SELECT pg_catalog.set_config('search_path', '', false);
+CREATE TABLE settings (key text, value text);
+INSERT INTO settings VALUES ('note', 'SET transaction_timeout = 0;');
+INSERT INTO settings VALUES ('global_proxy', 'enc:v1:canary');
+COPY settings (key, value) FROM stdin;
+\unrestrict not-a-meta-command
+\.
+\unrestrict abc123
+SQL
+export FAKE_DUMP="$SRC2/dump.sql"
+(cd "$SRC2" && bash scripts/backup.sh >out.log 2>&1) \
+  || fail "backup of newer-pg_dump set failed: $(cat "$SRC2/out.log")"
+MANIFEST2=$(echo "$SRC2"/backups/artex-manifest-*.txt)
+DB2=$(echo "$SRC2"/backups/artex-db-*.sql.gz)
+sha_before=$(sha256sum "$DB2" | cut -d' ' -f1)
+export FAKE_LOAD_CAPTURE="$TMP/load.sql"
+(cd "$SRC2" && bash scripts/restore.sh --manifest "$MANIFEST2" \
+    --target-dir "$TMP/t9" --restore-db >"$TMP/t9.log" 2>&1) \
+  || fail "restore-db of newer-pg_dump set failed: $(cat "$TMP/t9.log")"
+[ -f "$FAKE_LOAD_CAPTURE" ] || fail "database load stream was not captured"
+if grep -q '^SET transaction_timeout' "$FAKE_LOAD_CAPTURE"; then
+  fail "SET transaction_timeout reached psql; older server would reject the load"
+fi
+if grep -q '^\\restrict' "$FAKE_LOAD_CAPTURE"; then
+  fail "\\restrict reached psql"
+fi
+if grep -qx '\\unrestrict abc123' "$FAKE_LOAD_CAPTURE"; then
+  fail "trailing \\unrestrict reached psql"
+fi
+grep -qx 'SET totally_unknown_param = 1;' "$FAKE_LOAD_CAPTURE" \
+  || fail "unknown SET was masked by the filter; it must still fail loudly"
+grep -qF "INSERT INTO settings VALUES ('note', 'SET transaction_timeout = 0;');" "$FAKE_LOAD_CAPTURE" \
+  || fail "data line mentioning transaction_timeout was eaten by the filter"
+grep -qx '\\unrestrict not-a-meta-command' "$FAKE_LOAD_CAPTURE" \
+  || fail "COPY data row was eaten by the filter"
+[ "$(sha256sum "$DB2" | cut -d' ' -f1)" = "$sha_before" ] \
+  || fail "restore modified the dump artifact; manifest checksum would break"
+gzip -dc "$DB2" | grep -q '^SET transaction_timeout' \
+  || fail "artifact lost its original header lines"
 
 echo "restore tests passed"

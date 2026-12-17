@@ -76,7 +76,14 @@ scripts/restore.sh --manifest backups/artex-manifest-<ts>.txt --restore-db
 
 `--restore-db` loads the dump in a single transaction with `ON_ERROR_STOP`
 (a failed load rolls back) and refuses a non-empty target database without
-`--force-db`. An existing `keys/` or `data/` is never replaced without
+`--force-db`. Client/server version skew is tolerated for the header lines
+only newer `pg_dump` emits (`SET transaction_timeout`, `\restrict` /
+`\unrestrict`): restore filters exactly those from the load stream so an
+older server (e.g. PostgreSQL 16) accepts a dump taken with a newer client,
+without modifying the artifact or its manifest checksum. Any other unknown
+parameter still fails the load loudly. Prefer matching `pg_dump`/`psql`
+client and server major versions when you can; the filter is a safety net,
+not a version-downgrade path. An existing `keys/` or `data/` is never replaced without
 `--force`, and then only moved aside to `<name>.pre-restore-<ts>`. Restore
 `keys/` before starting ARTEX against the restored dump: startup key-checks
 every sealed column and refuses a wrong or missing key. Manual equivalent:

@@ -15,7 +15,11 @@
 #                     Refused when the target database already has tables,
 #                     unless --force-db is given. The load runs with
 #                     ON_ERROR_STOP inside a single transaction, so a failed
-#                     load leaves the previous database untouched.
+#                     load leaves the previous database untouched. Header
+#                     lines only newer pg_dump emits (SET transaction_timeout,
+#                     \restrict/\unrestrict) are filtered from the load
+#                     stream so older servers accept the dump; the artifact
+#                     itself is never modified.
 #   --force           replace an existing keys/ or data/ in the target. The
 #                     replaced tree is moved aside to <name>.pre-restore-<ts>,
 #                     never deleted.
@@ -38,6 +42,33 @@ mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1;
   else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+# pg_dump newer than the server emits header lines an older server/psql
+# rejects under ON_ERROR_STOP: SET transaction_timeout (PG17+; PG16 answers
+# "unrecognized configuration parameter") and the \restrict/\unrestrict
+# psql meta-commands. Drop exactly those, and only those, from the restore
+# stream -- never from the artifact, so manifest checksums stay valid.
+# SET/\restrict are dropped only in the header (before the first real
+# instruction) and \unrestrict only as a whole line outside COPY data, so
+# identical-looking data rows survive. Everything else, including unknown
+# SET parameters and real errors, reaches psql untouched and still fails.
+filter_dump_stream() {
+  awk '
+    BEGIN { header = 1; copy = 0 }
+    copy {
+      print
+      if ($0 == "\\.") copy = 0
+      next
+    }
+    header && /^SET[[:space:]]+transaction_timeout[[:space:]]*=/ { next }
+    header && /^\\restrict([[:space:]]|$)/ { next }
+    header && $0 !~ /^[[:space:]]*$/ && $0 !~ /^--/ &&
+      $0 !~ /^SET[[:space:]]/ &&
+      $0 !~ /^SELECT[[:space:]]+pg_catalog\.set_config\(/ { header = 0 }
+    !header && /^\\unrestrict([[:space:]]|$)/ { next }
+    /^COPY[[:space:]].*[[:space:]]FROM[[:space:]]+stdin;/ { copy = 1 }
+    { print }
+  '
 }
 
 MANIFEST="" TARGET_DIR="$ROOT" VERIFY_ONLY=0 RESTORE_DB=0 FORCE=0 FORCE_DB=0
@@ -200,7 +231,7 @@ if [ "$RESTORE_DB" -eq 1 ]; then
   fi
   # Single transaction + ON_ERROR_STOP: a corrupt dump aborts and rolls back
   # instead of leaving a half-loaded database.
-  if ! gzip -dc "$DB_FILE" | "${COMPOSE_CMD[@]}" exec -T postgres \
+  if ! gzip -dc "$DB_FILE" | filter_dump_stream | "${COMPOSE_CMD[@]}" exec -T postgres \
       psql -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" -v ON_ERROR_STOP=1 --single-transaction -q; then
     fail "database load failed and was rolled back; check the dump and target database"
   fi
