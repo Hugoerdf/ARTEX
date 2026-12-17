@@ -42,6 +42,8 @@ func intentIdentity(expID int64, summary string, anchors []int64) string {
 // and insert run in one transaction under an advisory lock keyed by the
 // deterministic identity, so concurrent planner rounds and retries cannot
 // create duplicates. A finished intent does not block a genuinely new one.
+// Only AddPlannerIntent (the planner tool path) reaches this; plain
+// AddIntent repeats are legitimate distinct intents and never collapse.
 func (s *ExplorationStore) addIntentDedup(payload map[string]any, priority int, anchors []int64, origin string) (int64, error) {
 	summary, _ := payload["summary"].(string)
 	if normalizeIntentSummary(summary) == "" {

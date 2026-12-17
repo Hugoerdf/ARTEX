@@ -302,7 +302,10 @@ func missingAnchorAssetIDs(ids []int64, found map[int64]bool) []int64 {
 	return missing
 }
 
-// AddIntent is a convenience: an open intent.
+// AddIntent is a convenience: an open intent. It never deduplicates:
+// repeated identical intents are legitimate outside the planner tool path
+// (seed/human directions, delayed observations, frontier fixtures), so each
+// call creates its own row.
 func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, anchors []int64, origin string) (int64, error) {
 	if origin == "" {
 		origin = "planner"
@@ -311,7 +314,20 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 	if err != nil {
 		return 0, err
 	}
-	return s.addIntentDedup(normalized, priority, anchors, origin)
+	return s.AddNode("intent", normalized, priority, "open", origin, anchors)
+}
+
+// AddPlannerIntent is the planner tool's entry point: like AddIntent, but a
+// retry or concurrent planner round resubmitting the same active direction
+// (same normalized summary and anchor set) returns the existing intent
+// instead of creating a duplicate (#1193). Dedup is scoped to this path
+// only; see AddIntent.
+func (s *ExplorationStore) AddPlannerIntent(payload map[string]any, priority int, anchors []int64) (int64, error) {
+	normalized, err := normalizeIntentSchedule(payload)
+	if err != nil {
+		return 0, err
+	}
+	return s.addIntentDedup(normalized, priority, anchors, "planner")
 }
 
 // AddGoal writes a goal node (state open).

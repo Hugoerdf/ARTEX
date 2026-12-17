@@ -24,8 +24,9 @@ func TestIntentIdentityDeterministicAndDigitSensitive(t *testing.T) {
 }
 
 // Concurrent planner rounds submitting the same intent create exactly one
-// row; a different intent is never eliminated. Needs PostgreSQL.
-func TestAddIntentDedupConcurrent(t *testing.T) {
+// row; a different intent is never eliminated, and plain AddIntent repeats
+// (outside the planner tool path) stay distinct rows. Needs PostgreSQL.
+func TestAddPlannerIntentDedupConcurrent(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		SkipPGUnavailable(t, err)
@@ -46,7 +47,7 @@ func TestAddIntentDedupConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ids[i], errs[i] = store.AddIntent(map[string]any{"summary": "Probe port 8080"}, 5, nil, "planner")
+			ids[i], errs[i] = store.AddPlannerIntent(map[string]any{"summary": "Probe port 8080"}, 5, nil)
 		}()
 	}
 	wg.Wait()
@@ -58,12 +59,26 @@ func TestAddIntentDedupConcurrent(t *testing.T) {
 			t.Fatalf("duplicate intent created: %d vs %d", ids[i], ids[0])
 		}
 	}
-	other, err := store.AddIntent(map[string]any{"summary": "Probe port 8081"}, 5, nil, "planner")
+	other, err := store.AddPlannerIntent(map[string]any{"summary": "Probe port 8081"}, 5, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if other == ids[0] {
 		t.Fatal("different intent was deduplicated away")
+	}
+	// Dedup is scoped to the planner tool path: direct AddIntent repeats of
+	// the same summary are legitimate distinct intents (paging, delayed
+	// observations, claim fixtures) and must not collapse.
+	seen := map[int64]bool{ids[0]: true, other: true}
+	for range 3 {
+		id, err := store.AddIntent(map[string]any{"summary": "Probe port 8080"}, 5, nil, "planner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen[id] {
+			t.Fatalf("plain AddIntent repeat collapsed into intent %d", id)
+		}
+		seen[id] = true
 	}
 	// Concurrent claims: exactly one owner wins the lease.
 	tokens := make([]string, n)
