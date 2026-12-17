@@ -21,8 +21,9 @@
 # database dump. Treat the output directory as secret material.
 #
 # The database dump runs inside the postgres compose service, so no psql client
-# is needed on the host. Restore into an empty database, and restore keys/
-# before starting ARTEX against the restored dump:
+# is needed on the host. Restore the set with scripts/restore.sh (server
+# stopped, empty target database); it validates the archives, restores keys/
+# and data/, then pipes the dump to psql. Manual equivalent:
 #   gunzip -c backups/artex-db-<ts>.sql.gz | docker compose exec -T postgres \
 #     sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 #   tar -xzf backups/artex-keys-<ts>.tar.gz   # recreates ./keys

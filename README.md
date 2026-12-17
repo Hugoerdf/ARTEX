@@ -963,12 +963,20 @@ up separately; the script never writes it into the archive.
 > `docker compose -f docker-compose.yml -f docker-compose.desktop.yml config --volumes` and
 > `docker volume ls`; back up the project's `keys` volume the same way).
 
-With the `postgres` service running and the target database empty, restore the dump:
+With the server stopped, the `postgres` service running and the target database empty, restore the backup set:
 
 ```bash
-gunzip -c backups/artex-db-<timestamp>.sql.gz | docker compose exec -T postgres \
-  sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+scripts/restore.sh --db backups/artex-db-<timestamp>.sql.gz \
+  --keys backups/artex-keys-<timestamp>.tar.gz \
+  --data backups/artex-data-<timestamp>.tar.gz
 ```
+
+`restore.sh` validates the archives first, refuses to clobber existing
+`keys/`/`data/` without `--force`, and refuses a non-empty target database
+without `--allow-nonempty-db`; `--sql-out FILE --target-dir DIR` rehearses
+into a disposable directory. `scripts/test-backup-restore.sh` proves the full
+backup → destroy → restore cycle, including decryption with the restored key
+and orphan checks.
 
 Stored secrets (LLM API keys, proxies and gateway custom headers, MCP env, task credentials, notification channel config,
 the chat bot token,

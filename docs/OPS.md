@@ -59,12 +59,25 @@ scripts/backup.sh                       # database dump only, 14 rotations
 scripts/backup.sh --with-data --keep 30 # also archive the data/ bind mount
 ```
 
-The dump runs inside the `postgres` compose service, so no host `psql` is needed. Restore into an empty database:
+The dump runs inside the `postgres` compose service, so no host `psql` is needed. Restore with the server stopped into an empty database:
 
 ```bash
-gunzip -c backups/artex-db-<ts>.sql.gz | docker compose exec -T postgres \
-  sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+scripts/restore.sh --db backups/artex-db-<ts>.sql.gz \
+  --keys backups/artex-keys-<ts>.tar.gz \
+  --data backups/artex-data-<ts>.tar.gz
 ```
+
+`restore.sh` validates the archives before extracting anything (members only
+under `keys/`/`data/`, no links or path traversal), refuses to clobber an
+existing `keys/`/`data/` without `--force`, refuses a sealed dump with no key
+source, and refuses a non-empty target database without
+`--allow-nonempty-db`. `--sql-out FILE --target-dir DIR` rehearses a restore
+into a disposable directory without touching PostgreSQL.
+`scripts/test-backup-restore.sh` proves the whole cycle disposably: backup,
+source destroyed, restore, byte-identical keys/data, foreign-key and
+artifact-reference checks with no orphans, and sealed secrets decrypting with
+the restored key (the pg_dump/psql transport is faked there; real
+Docker/PostgreSQL restore is separate integration coverage).
 
 Back up the key directory as well: without it, JWTs cannot be verified and sealed
 secrets cannot be decrypted. Keep it outside the database backup but under the same
