@@ -225,12 +225,20 @@ func (s *ExplorationStore) Root() (description, goal string, err error) {
 
 // AddNode writes a typed reasoning node with optional anchors to asset ids.
 func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
-	raw, _ := json.Marshal(payload)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	id, err := s.addNodeTx(tx, kind, payload, priority, state, origin, anchors)
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
+}
+
+func (s *ExplorationStore) addNodeTx(tx *sql.Tx, kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
+	raw, _ := json.Marshal(payload)
 	// Validate asset anchors before creating a node. Key-share locks retain the
 	// checked assets through commit, closing the check/insert deletion race.
 	if len(anchors) > 0 {
@@ -250,7 +258,7 @@ VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
 			return 0, err
 		}
 	}
-	return id, tx.Commit()
+	return id, nil
 }
 
 func checkAnchorAssets(tx *sql.Tx, ids []int64) error {
@@ -294,7 +302,10 @@ func missingAnchorAssetIDs(ids []int64, found map[int64]bool) []int64 {
 	return missing
 }
 
-// AddIntent is a convenience: an open intent.
+// AddIntent is a convenience: an open intent. It never deduplicates:
+// repeated identical intents are legitimate outside the planner tool path
+// (seed/human directions, delayed observations, frontier fixtures), so each
+// call creates its own row.
 func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, anchors []int64, origin string) (int64, error) {
 	if origin == "" {
 		origin = "planner"
@@ -304,6 +315,19 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 		return 0, err
 	}
 	return s.AddNode("intent", normalized, priority, "open", origin, anchors)
+}
+
+// AddPlannerIntent is the planner tool's entry point: like AddIntent, but a
+// retry or concurrent planner round resubmitting the same active direction
+// (same normalized summary and anchor set) returns the existing intent
+// instead of creating a duplicate (#1193). Dedup is scoped to this path
+// only; see AddIntent.
+func (s *ExplorationStore) AddPlannerIntent(payload map[string]any, priority int, anchors []int64) (int64, error) {
+	normalized, err := normalizeIntentSchedule(payload)
+	if err != nil {
+		return 0, err
+	}
+	return s.addIntentDedup(normalized, priority, anchors, "planner")
 }
 
 // AddGoal writes a goal node (state open).

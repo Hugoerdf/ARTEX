@@ -25,10 +25,13 @@ type Client struct {
 // (Proxy: nil) so panel->runner calls on runner-net are never proxied.
 func NewClient(baseURL, token string) *Client {
 	tr := &http.Transport{
-		Proxy:                 nil,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       60 * time.Second,
-		ResponseHeaderTimeout: 0, // exec calls can run up to MaxTimeoutMS
+		Proxy:               nil,
+		MaxIdleConns:        16,
+		IdleConnTimeout:     60 * time.Second,
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+		// No ResponseHeaderTimeout/Client.Timeout: exec calls can run up to
+		// MaxTimeoutMS and are bounded by the caller's context deadline.
 	}
 	return &Client{
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),

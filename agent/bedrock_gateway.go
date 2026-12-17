@@ -95,7 +95,11 @@ func (t *bedrockGatewayTransport) RoundTrip(req *http.Request) (*http.Response, 
 	if req.URL.Path != strings.TrimRight(mustURLPath(t.baseURL), "/")+"/v1/messages" {
 		return nil, errors.New("unexpected Bedrock gateway request path")
 	}
-	raw, err := io.ReadAll(req.Body)
+	raw, err := io.ReadAll(io.LimitReader(req.Body, (64<<20)+1))
+	if err == nil && len(raw) > 64<<20 {
+		_ = req.Body.Close()
+		return nil, errors.New("Bedrock gateway request body too large")
+	}
 	_ = req.Body.Close()
 	if err != nil {
 		return nil, err
@@ -178,7 +182,11 @@ func (t *bedrockGatewayTransport) RoundTrip(req *http.Request) (*http.Response, 
 		return &copy, nil
 	}
 	if !streaming {
-		rawBody, err := io.ReadAll(resp.Body)
+		rawBody, err := io.ReadAll(io.LimitReader(resp.Body, (32<<20)+1))
+		if err == nil && len(rawBody) > 32<<20 {
+			_ = resp.Body.Close()
+			return nil, errors.New("Bedrock gateway response body too large")
+		}
 		_ = resp.Body.Close()
 		if err != nil {
 			return nil, err
@@ -190,10 +198,13 @@ func (t *bedrockGatewayTransport) RoundTrip(req *http.Request) (*http.Response, 
 		return jsonResponse(resp, adapted), nil
 	}
 	if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "application/vnd.amazon.eventstream") {
-		rawBody, err := io.ReadAll(resp.Body)
+		rawBody, err := io.ReadAll(io.LimitReader(resp.Body, (32<<20)+1))
 		_ = resp.Body.Close()
 		if err != nil {
 			return nil, err
+		}
+		if len(rawBody) > 32<<20 {
+			return nil, errors.New("Bedrock gateway response body too large")
 		}
 		sse, ok, err := chatCompletionToSSE(rawBody)
 		if err != nil {

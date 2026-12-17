@@ -1469,7 +1469,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if gateWarn != "" {
 		payload["gate_constant_shadow_warning"] = gateWarn
 	}
-	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
+	id, err := t.ts.AddPlannerIntent(payload, priority, anchors)
 	if err != nil {
 		return 0, err
 	}

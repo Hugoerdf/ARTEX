@@ -217,9 +217,12 @@ func NewDockerBackend(cfg DockerConfig) *DockerBackend {
 	tr := &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
+			d := net.Dialer{Timeout: 10 * time.Second}
 			return d.DialContext(ctx, "unix", sock)
 		},
+		// Header bound only for non-stream calls is not separable here;
+		// exec streams are bounded by the caller's context deadline.
+		ExpectContinueTimeout: 5 * time.Second,
 	}
 	return &DockerBackend{
 		cfg:   cfg,
