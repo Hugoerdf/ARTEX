@@ -302,3 +302,36 @@ This behavior is surfaced explicitly rather than failing silently:
 
 - Migration `0023_task_scope_operator_approval.sql` adds `task_scope.approved_by_operator BOOLEAN NOT NULL DEFAULT FALSE` and backfills `approved_by_operator = TRUE` for all existing `source = 'manual'` rows so upgraded operator-scoped tasks retain sandbox egress immediately.
 - Goal-derived/agent scopes (`source = 'agent'`, created via `add_task_scope`) and auto-discovered scopes (`source = 'auto'`, created via `insert_assets`) remain `approved_by_operator = FALSE` (coverage-only) and **must be re-approved once via the Task Scope UI (`POST /api/tasks/{id}/scope`)** if sandbox egress is required for those hosts.
+
+### Runtime E2E proof (delivery G)
+
+Unit tests prove the container/pod specifications and the policy decisions;
+they do not prove a real Docker daemon, a CNI enforcing NetworkPolicy, or a
+real Chromium. `scripts/e2e-g.sh` runs that proof where the prerequisites
+exist and reports each suite as PASS, SKIP (with the missing prerequisite
+named), or FAIL — a skipped suite is never a pass, and `--strict` makes any
+skip fail the run:
+
+```sh
+scripts/e2e-g.sh docker --build   # containment, egress, deny rules, controlled DNS
+scripts/e2e-g.sh kube             # Helm-deployed runner: isolation, DNS, kill, recovery
+scripts/e2e-g.sh browser          # real Chromium vs the in-path egress guard
+scripts/e2e-g.sh restore          # backup/restore proof (no daemon needed)
+scripts/e2e-g.sh all --strict     # everything; any skip fails
+```
+
+The Docker suite includes the controlled-DNS runtime checks: the worker's
+`/etc/resolv.conf` is the dead resolver, local resolution fails, and direct
+DNS queries to Docker's embedded resolver (127.0.0.11), to a public resolver
+over UDP and TCP, and over IPv6 all go unanswered, while an out-of-scope
+name is refused by the proxy (403) before any resolution. The Kubernetes
+suite asserts the same dead-resolver posture in the worker pod. The browser
+suite drives a real Chromium against two local origins and asserts the
+guard-refused origin observes zero hits across direct navigation, redirect,
+subresource, fetch and WebSocket attempts; service-worker-issued requests
+are a known limitation of the page-level Fetch interception and are
+contained in production by the mandatory egress proxy. No suite needs
+internet access unless `ARTEX_E2E_INTERNET=1` opts into the allowed-egress
+check. These suites are gated by environment variables
+(`ARTEX_SANDBOX_DOCKER_TEST`, `ARTEX_SANDBOX_KUBE_E2E`, `ARTEX_BROWSER_E2E`)
+and do not run in the default CI workflow.
