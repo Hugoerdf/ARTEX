@@ -1469,22 +1469,14 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if gateWarn != "" {
 		payload["gate_constant_shadow_warning"] = gateWarn
 	}
-	id, err := t.ts.AddPlannerIntent(payload, priority, anchors)
+	// Upstream lineage is written by AddPlannerIntent in the same
+	// transaction as the node (empty parents fall back to the origin fact
+	// there): "multiple facts combine into one new intent" stays
+	// expressible, provenance joins the dedup identity, and a link failure
+	// fails the submission instead of being ignored.
+	id, err := t.ts.AddPlannerIntent(payload, priority, anchors, parents)
 	if err != nil {
 		return 0, err
-	}
-	// upstream lineage: link each (validated) fact/finding parent → this intent, so
-	// "multiple facts combine into one new intent" is expressible.
-	for _, parent := range parents {
-		_ = t.ts.Link(parent, db.RelDerivedFrom, id)
-	}
-	// a top-level intent (no explicit parent) connects to the origin fact, so every
-	// intent still traces back to a fact node — at task start the only fact is the
-	// origin, and the first intents derive from it.
-	if len(parents) == 0 {
-		if origin, _ := t.ts.OriginFactID(); origin > 0 {
-			_ = t.ts.Link(origin, db.RelDerivedFrom, id)
-		}
 	}
 	return id, nil
 }

@@ -319,15 +319,44 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 
 // AddPlannerIntent is the planner tool's entry point: like AddIntent, but a
 // retry or concurrent planner round resubmitting the same active direction
-// (same normalized summary and anchor set) returns the existing intent
-// instead of creating a duplicate (#1193). Dedup is scoped to this path
-// only; see AddIntent.
-func (s *ExplorationStore) AddPlannerIntent(payload map[string]any, priority int, anchors []int64) (int64, error) {
+// returns the existing intent instead of creating a duplicate (#1193).
+// "Same" is semantic (see intentIdentity): summary, anchors, parent
+// provenance, priority, schedule, wait_for_lease and gains/consumes must all
+// match, so a re-plan that changes any Planner decision is a new intent,
+// never silently collapsed. Dedup is scoped to this path only; see
+// AddIntent.
+//
+// parents are the validated fact/finding nodes this direction derives from;
+// empty means top-level and falls back to the origin fact so every intent
+// traces back to a fact node. Provenance edges are written in the same
+// transaction as the node (and unioned on a dedup hit); a link failure
+// fails the submission instead of leaving an unlinked intent.
+func (s *ExplorationStore) AddPlannerIntent(payload map[string]any, priority int, anchors, parents []int64) (int64, error) {
 	normalized, err := normalizeIntentSchedule(payload)
 	if err != nil {
 		return 0, err
 	}
-	return s.addIntentDedup(normalized, priority, anchors, "planner")
+	effective := make([]int64, 0, len(parents))
+	seen := map[int64]bool{}
+	for _, p := range parents {
+		if p > 0 && !seen[p] {
+			seen[p] = true
+			effective = append(effective, p)
+		}
+	}
+	if len(effective) == 0 {
+		origin, err := s.OriginFactID()
+		if err != nil {
+			return 0, err
+		}
+		if origin > 0 {
+			effective = []int64{origin}
+		}
+	}
+	if len(effective) > 0 {
+		normalized["parent_ids"] = effective
+	}
+	return s.addIntentDedup(normalized, priority, anchors, effective, "planner")
 }
 
 // AddGoal writes a goal node (state open).
