@@ -10,33 +10,42 @@
 #   --target-dir DIR  install root to restore keys/ and data/ into
 #                     (default: repo root)
 #   --verify-only     verify the set (checksums, integrity, completeness,
-#                     permissions) and change nothing
+#                     permissions, archive member types/links) and change
+#                     nothing
 #   --restore-db      also load the dump into the postgres compose service.
-#                     Refused when the target database already has tables,
-#                     unless --force-db is given. The load runs with
-#                     ON_ERROR_STOP inside a single transaction, so a failed
-#                     load leaves the previous database untouched. Header
-#                     lines only newer pg_dump emits (SET transaction_timeout,
-#                     \restrict/\unrestrict) are filtered from the load
-#                     stream so older servers accept the dump; the artifact
-#                     itself is never modified.
+#                     The target database must be empty (no user objects in
+#                     any schema); there is deliberately no --force-db:
+#                     restore into a new empty database and keep the
+#                     previous one. All database preflight checks (Compose,
+#                     Postgres reachable, permissions, emptiness) run before
+#                     any file is modified. The load runs with ON_ERROR_STOP
+#                     inside a single transaction; if it fails, the file
+#                     trees are rolled back to their pre-restore state, so
+#                     files and database never end up silently mismatched.
+#                     Header lines only newer pg_dump emits (SET
+#                     transaction_timeout, \restrict/\unrestrict) are
+#                     filtered from the load stream so older servers accept
+#                     the dump; the artifact itself is never modified.
 #   --force           replace an existing keys/ or data/ in the target. The
 #                     replaced tree is moved aside to <name>.pre-restore-<ts>,
 #                     never deleted.
-#   --force-db        allow --restore-db into a non-empty database
 #
 # Fail-closed rules, all checked before any change: every artifact listed in
 # the manifest must exist with a matching SHA-256 and size; artifacts must
 # not be group/world-readable; the dump must be intact gzip carrying a
-# pg_dump header; archives must list cleanly and contain only keys/ or data/
-# paths (no absolute paths, no ..); a dump holding encrypted secrets
-# (enc:v1:) requires the keys artifact or ARTEX_SECRET_KEY. A set that fails
-# any check restores nothing.
+# pg_dump header; archives must list cleanly, contain only keys/ or data/
+# paths (no absolute paths, no ..), and pass member-type validation: keys/
+# holds regular files and directories only (no symlinks, hard links or
+# special files), data/ links must provably resolve inside data/. Extraction
+# never preserves archive owners or privileged permissions. A dump holding
+# encrypted secrets (enc:v1:) requires the keys artifact or
+# ARTEX_SECRET_KEY (environment or .env). A set that fails any check
+# restores nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 
-usage() { sed -n '2,34p' "$0" | sed -E 's/^# ?//'; }
+usage() { sed -n '2,44p' "$0" | sed -E 's/^# ?//'; }
 fail() { echo "restore refused: $*" >&2; exit 1; }
 mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 sha256_of() {
@@ -70,8 +79,24 @@ filter_dump_stream() {
     { print }
   '
 }
+# Normalize a relative path (resolve . and .. lexically). Prints the
+# normalized path, or nothing if it escapes above its starting point.
+normalize_rel() {
+  local IFS=/ part
+  local -a stack=()
+  for part in $1; do
+    case "$part" in
+      ''|.) ;;
+      ..) if [ "${#stack[@]}" -eq 0 ]; then return 1; fi
+          unset 'stack[${#stack[@]}-1]' ;;
+      *) stack+=("$part") ;;
+    esac
+  done
+  local IFS=/
+  printf '%s' "${stack[*]}"
+}
 
-MANIFEST="" TARGET_DIR="$ROOT" VERIFY_ONLY=0 RESTORE_DB=0 FORCE=0 FORCE_DB=0
+MANIFEST="" TARGET_DIR="$ROOT" VERIFY_ONLY=0 RESTORE_DB=0 FORCE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --manifest) MANIFEST="${2:?}"; shift 2 ;;
@@ -79,7 +104,7 @@ while [ $# -gt 0 ]; do
     --verify-only) VERIFY_ONLY=1; shift ;;
     --restore-db) RESTORE_DB=1; shift ;;
     --force) FORCE=1; shift ;;
-    --force-db) FORCE_DB=1; shift ;;
+    --force-db) fail "--force-db was removed: it never truly replaced a database. Restore into a new empty database (previous database preserved) and point ARTEX at it" ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -142,24 +167,68 @@ gzip -t "$DB_FILE" 2>/dev/null || fail "database dump is not intact gzip: $(base
 if ! (set +o pipefail; gzip -dc "$DB_FILE" | head -c 65536 | grep -q 'PostgreSQL database dump'); then
   fail "database dump lacks the pg_dump header (corrupt or not a pg_dump file)"
 fi
+# Validate archive members by name AND type/link target before extraction.
+# tar -tv lines: "<mode> <owner> <size> <date> <time> <name>[ -> target |
+# link to target]"; the first mode character is the member type.
 check_archive() { # $1=file $2=expected top dir
-  local listing
-  listing=$(tar -tzf "$1" 2>/dev/null) || fail "archive does not list cleanly: $(basename "$1")"
-  [ -n "$listing" ] || fail "archive is empty: $(basename "$1")"
-  if printf '%s\n' "$listing" | grep -qv "^$2\(/\|$\)"; then
-    fail "archive $(basename "$1") contains paths outside $2/"
-  fi
-  if printf '%s\n' "$listing" | grep -qE '(^|/)\.\.(/|$)'; then
-    fail "archive $(basename "$1") contains .. paths"
-  fi
+  local verbose line type rest name target resolved dir
+  verbose=$(tar -tvzf "$1" 2>/dev/null) || fail "archive does not list cleanly: $(basename "$1")"
+  [ -n "$verbose" ] || fail "archive is empty: $(basename "$1")"
+  while IFS= read -r line; do
+    type="${line:0:1}"
+    rest=$(printf '%s' "$line" | awk '{ $1=$2=$3=$4=$5=""; sub(/^ +/,""); print }')
+    name="$rest" target=""
+    case "$rest" in
+      *' -> '*) name="${rest%% -> *}"; target="${rest#* -> }" ;;
+      *' link to '*) name="${rest%% link to *}"; target="${rest#* link to }" ;;
+    esac
+    case "$name" in
+      "$2"|"$2"/*) ;;
+      *) fail "archive $(basename "$1") contains paths outside $2/: $name" ;;
+    esac
+    case "/$name/" in
+      */../*) fail "archive $(basename "$1") contains .. paths: $name" ;;
+    esac
+    case "$type" in
+      -|d) ;;
+      l|h)
+        if [ "$2" = keys ]; then
+          fail "archive $(basename "$1") contains a link in keys/ ($name); key material must be regular files only"
+        fi
+        case "$target" in
+          ''|/*) fail "archive $(basename "$1") contains a link with absolute/empty target: $name -> $target" ;;
+        esac
+        if [ "$type" = h ]; then
+          # Hard-link targets are archive-root-relative member names.
+          resolved=$(normalize_rel "$target") || resolved=""
+        else
+          dir=$(dirname "$name")
+          resolved=$(normalize_rel "$dir/$target") || resolved=""
+        fi
+        case "$resolved" in
+          "$2"|"$2"/*) ;;
+          *) fail "archive $(basename "$1") contains a link escaping $2/: $name -> $target" ;;
+        esac
+        ;;
+      *) fail "archive $(basename "$1") contains a special file (type '$type'): $name" ;;
+    esac
+  done <<EOF
+$verbose
+EOF
 }
 [ -n "$KEYS_FILE" ] && check_archive "$KEYS_FILE" keys
 [ -n "$DATA_FILE" ] && check_archive "$DATA_FILE" data
 
 # Encrypted secrets need their key material available before anything moves.
+# ARTEX_SECRET_KEY may live only in .env; check for a non-empty assignment
+# without printing or sourcing its contents here.
+secret_key_available() {
+  [ -n "${ARTEX_SECRET_KEY:-}" ] && return 0
+  [ -f "$ROOT/.env" ] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?ARTEX_SECRET_KEY=[^[:space:]#]' "$ROOT/.env"
+}
 if (set +o pipefail; gzip -dc "$DB_FILE" | grep -q 'enc:v1:'); then
-  if [ -z "$KEYS_FILE" ] && [ -z "${ARTEX_SECRET_KEY:-}" ]; then
-    fail "dump holds encrypted secrets (enc:v1:) but the set has no keys artifact and ARTEX_SECRET_KEY is unset; restoring would strand them"
+  if [ -z "$KEYS_FILE" ] && ! secret_key_available; then
+    fail "dump holds encrypted secrets (enc:v1:) but the set has no keys artifact and ARTEX_SECRET_KEY is unset (environment and .env checked); restoring would strand them"
   fi
 fi
 
@@ -172,43 +241,8 @@ if [ "$VERIFY_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-# --- Restore files: stage, then swap; never delete a valid install ----------
-mkdir -p "$TARGET_DIR"
-TS=$(date -u +%Y%m%dT%H%M%SZ)
-STAGE=$(mktemp -d "$TARGET_DIR/.restore-stage-XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT
-chmod 700 "$STAGE"
-[ -n "$KEYS_FILE" ] && tar -xzf "$KEYS_FILE" -C "$STAGE"
-[ -n "$DATA_FILE" ] && tar -xzf "$DATA_FILE" -C "$STAGE"
-# Key material lands private regardless of the modes recorded in the tar.
-[ -d "$STAGE/keys" ] && chmod 700 "$STAGE/keys"
-for f in "$STAGE/keys/secret.key" "$STAGE/keys/jwt.key"; do
-  [ -f "$f" ] && chmod 600 "$f"
-done
-
-swap_in() { # $1=name (keys|data)
-  [ -d "$STAGE/$1" ] || return 0
-  if [ -e "$TARGET_DIR/$1" ]; then
-    if [ "$FORCE" -ne 1 ]; then
-      fail "$TARGET_DIR/$1 already exists; refusing to replace a live install without --force (nothing was changed for $1)"
-    fi
-    mv "$TARGET_DIR/$1" "$TARGET_DIR/$1.pre-restore-$TS"
-    echo "previous $1 moved to $1.pre-restore-$TS"
-  fi
-  mv "$STAGE/$1" "$TARGET_DIR/$1"
-  echo "restored $TARGET_DIR/$1"
-}
-# Refuse up front if either tree would need --force, so a half-restore
-# (keys swapped, data refused) cannot happen.
-for name in keys data; do
-  if [ -d "$STAGE/$name" ] && [ -e "$TARGET_DIR/$name" ] && [ "$FORCE" -ne 1 ]; then
-    fail "$TARGET_DIR/$name already exists; refusing to replace a live install without --force (nothing was changed)"
-  fi
-done
-swap_in keys
-swap_in data
-
-# --- Restore the database -----------------------------------------------------
+# --- Database preflight: everything checkable, before any modification ------
+COMPOSE_CMD=() PGUSER_NAME="" PGDATABASE_NAME=""
 if [ "$RESTORE_DB" -eq 1 ]; then
   if [ -f .env ]; then
     set -a
@@ -218,22 +252,101 @@ if [ "$RESTORE_DB" -eq 1 ]; then
   fi
   PGUSER_NAME="${POSTGRES_USER:-artex}"
   PGDATABASE_NAME="${POSTGRES_DB:-artex}"
-  COMPOSE_CMD=()
   if docker compose version >/dev/null 2>&1; then COMPOSE_CMD=(docker compose);
   elif command -v docker-compose >/dev/null 2>&1; then COMPOSE_CMD=(docker-compose);
-  else fail "Compose v2 not found; files are restored, load the dump manually"; fi
-
-  tables=$("${COMPOSE_CMD[@]}" exec -T postgres psql -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" -tAc \
-    "SELECT count(*) FROM pg_tables WHERE schemaname='public'" 2>/dev/null | tr -d '[:space:]' || true)
-  case "$tables" in (*[!0-9]*|'') fail "cannot inspect target database (is postgres running?); files are restored, database untouched" ;; esac
-  if [ "$tables" -gt 0 ] && [ "$FORCE_DB" -ne 1 ]; then
-    fail "target database already has $tables public tables; refusing to load over it without --force-db (database untouched)"
+  else fail "Compose v2 not found; nothing was changed"; fi
+  # Emptiness = no user objects in ANY schema (tables, views, sequences,
+  # functions, ...), not just tables in public. A database holding objects
+  # elsewhere is not empty and must not receive a dump over them.
+  objects=$("${COMPOSE_CMD[@]}" exec -T postgres psql -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" -tAc \
+    "SELECT /*artex-restore-emptiness*/ (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') AND c.relkind IN ('r','p','v','m','S','f')) + (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema'))" \
+    2>/dev/null | tr -d '[:space:]' || true)
+  case "$objects" in (*[!0-9]*|'') fail "cannot inspect target database (is postgres running, credentials/permissions ok?); nothing was changed" ;; esac
+  if [ "$objects" -gt 0 ]; then
+    fail "target database $PGDATABASE_NAME already holds $objects user objects; refusing to load over it. Restore into a new empty database and keep this one (nothing was changed)"
   fi
-  # Single transaction + ON_ERROR_STOP: a corrupt dump aborts and rolls back
-  # instead of leaving a half-loaded database.
+fi
+# Target must be writable before staging/swapping anything.
+if [ -e "$TARGET_DIR" ]; then
+  [ -d "$TARGET_DIR" ] && [ -w "$TARGET_DIR" ] || fail "target dir is not a writable directory: $TARGET_DIR (nothing was changed)"
+else
+  parent=$(dirname "$TARGET_DIR")
+  [ -d "$parent" ] && [ -w "$parent" ] || fail "target dir parent is not writable: $parent (nothing was changed)"
+fi
+
+# --- Restore files: stage, validate, then swap; never delete a valid install -
+mkdir -p "$TARGET_DIR"
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+STAGE=$(mktemp -d "$TARGET_DIR/.restore-stage-XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+chmod 700 "$STAGE"
+# Never preserve archive owners or privileged permissions; controlled
+# permissions are applied below.
+[ -n "$KEYS_FILE" ] && tar --no-same-owner --no-same-permissions -xzf "$KEYS_FILE" -C "$STAGE"
+[ -n "$DATA_FILE" ] && tar --no-same-owner --no-same-permissions -xzf "$DATA_FILE" -C "$STAGE"
+if [ -d "$STAGE/keys" ]; then
+  find "$STAGE/keys" -type d -exec chmod 700 {} +
+  find "$STAGE/keys" -type f -exec chmod 600 {} +
+fi
+# Strip setuid/setgid bits anywhere in restored data.
+[ -d "$STAGE/data" ] && find "$STAGE/data" -perm /6000 -exec chmod a-s {} + 2>/dev/null || true
+# Refuse up front if either tree would need --force, so a half-restore
+# (keys swapped, data refused) cannot happen.
+for name in keys data; do
+  if [ -d "$STAGE/$name" ] && [ -e "$TARGET_DIR/$name" ] && [ "$FORCE" -ne 1 ]; then
+    fail "$TARGET_DIR/$name already exists; refusing to replace a live install without --force (nothing was changed)"
+  fi
+done
+
+SWAPPED=()
+declare -A ASIDE=()
+rollback_files() {
+  local name rc=0
+  for name in "${SWAPPED[@]}"; do
+    if [ -e "$TARGET_DIR/$name" ]; then
+      mv "$TARGET_DIR/$name" "$TARGET_DIR/$name.failed-restore-$TS" || rc=1
+    fi
+    if [ -n "${ASIDE[$name]:-}" ] && [ -e "${ASIDE[$name]}" ]; then
+      mv "${ASIDE[$name]}" "$TARGET_DIR/$name" || rc=1
+    fi
+  done
+  return $rc
+}
+swap_in() { # $1=name (keys|data)
+  [ -d "$STAGE/$1" ] || return 0
+  ASIDE[$1]=""
+  if [ -e "$TARGET_DIR/$1" ]; then
+    mv "$TARGET_DIR/$1" "$TARGET_DIR/$1.pre-restore-$TS" || return 1
+    ASIDE[$1]="$TARGET_DIR/$1.pre-restore-$TS"
+    echo "previous $1 moved to $1.pre-restore-$TS"
+  fi
+  SWAPPED+=("$1")
+  mv "$STAGE/$1" "$TARGET_DIR/$1" || return 1
+  echo "restored $TARGET_DIR/$1"
+}
+if ! swap_in keys || ! swap_in data; then
+  if rollback_files; then
+    fail "file restore failed mid-swap; previous trees rolled back, database untouched"
+  else
+    fail "file restore failed mid-swap AND rollback was incomplete; inspect $TARGET_DIR (*.pre-restore-$TS / *.failed-restore-$TS) before starting ARTEX. Database untouched"
+  fi
+fi
+
+# --- Restore the database -----------------------------------------------------
+# Order contract: files swap first, database loads second, in one
+# transaction. If the load fails it rolls back AND the file trees roll back
+# to the pre-restore state (new trees kept aside as *.failed-restore-<ts>),
+# so the install is never left with new files over the old database or
+# vice versa. If the database load succeeds, no further step can fail the
+# restore: file replacement already happened.
+if [ "$RESTORE_DB" -eq 1 ]; then
   if ! gzip -dc "$DB_FILE" | filter_dump_stream | "${COMPOSE_CMD[@]}" exec -T postgres \
       psql -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" -v ON_ERROR_STOP=1 --single-transaction -q; then
-    fail "database load failed and was rolled back; check the dump and target database"
+    if rollback_files; then
+      fail "database load failed and was rolled back; file trees rolled back to the pre-restore state (new trees kept as *.failed-restore-$TS). Install unchanged"
+    else
+      fail "database load failed and was rolled back, but file rollback was incomplete; inspect $TARGET_DIR (*.pre-restore-$TS / *.failed-restore-$TS) before starting ARTEX"
+    fi
   fi
   echo "database restored into $PGDATABASE_NAME"
 else
