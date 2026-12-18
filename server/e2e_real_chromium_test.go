@@ -3,13 +3,22 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -29,10 +38,18 @@ import (
 // with the production argument builder (proxy forced, loopback bypass
 // removed, QUIC/WebRTC-UDP controlled), navigation goes through the real
 // sandbox EgressProxy with a scope policy, and assertions observe the page,
-// the origin server and the proxy audit log. The origin is a local test
-// server reached as app.target.test via the proxy's resolver, so no public
-// internet is needed. NoSandbox is set for this test only: it proves network
-// isolation, while the Chromium sandbox flag decision is covered by
+// the origin server and the proxy audit log. The origin is a local HTTPS
+// test server reached as app.target.test via the proxy's resolver, so no
+// public internet is needed. HTTPS is required, not cosmetic: a Service
+// Worker only registers in a secure context, and plain
+// http://app.target.test is not one (the first CI run failed exactly there:
+// window.__sw never became "registered"). The test certificate is accepted
+// through the production path — Ensure's caCertPath becomes Chromium's
+// --ignore-certificate-errors-spki-list pin for this cert only, never
+// --ignore-certificate-errors — so TLS verification is narrowed to the test
+// origin exactly as the recording-CA flow narrows it in production.
+// NoSandbox is set for this test only: it proves network isolation, while
+// the Chromium sandbox flag decision is covered by
 // TestSharedBrowserNoSandboxDecision and the args tests.
 func TestRealChromiumEgressAndProfileIsolation(t *testing.T) {
 	if os.Getenv("ARTEX_E2E_REAL") == "0" {
@@ -44,10 +61,15 @@ func TestRealChromiumEgressAndProfileIsolation(t *testing.T) {
 	}
 	t.Logf("chromium: %s", exe)
 
+	// Self-signed test certificate for app.target.test (+ 127.0.0.1 for the
+	// loopback-through-proxy navigation). It is its own CA so the SPKI pin
+	// production passes to Chromium matches the serving certificate.
+	caCertPath, serverCert := e2eTestCert(t)
+
 	var mu sync.Mutex
 	hits := map[string]int{}
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		hits[r.URL.Path]++
 		mu.Unlock()
@@ -60,7 +82,7 @@ func TestRealChromiumEgressAndProfileIsolation(t *testing.T) {
 <script>
 localStorage.setItem("gprobe","profile-a");
 if ("serviceWorker" in navigator) { navigator.serviceWorker.register("/sw.js").then(()=>{window.__sw="registered"}).catch(e=>{window.__sw="err:"+e}); }
-const ws = new WebSocket("ws://" + location.host + "/ws");
+const ws = new WebSocket("wss://" + location.host + "/ws");
 ws.onopen = () => { window.__ws = "open"; ws.send("ping"); };
 ws.onmessage = e => { window.__wsmsg = e.data; };
 </script>ORIGIN_OK`)
@@ -87,6 +109,8 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 			http.NotFound(w, r)
 		}
 	}))
+	origin.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}}
+	origin.StartTLS()
 	defer origin.Close()
 	originPort := origin.Listener.Addr().(*net.TCPAddr).Port
 
@@ -152,13 +176,16 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 
 	// Profile A: allowed navigation (via redirect), subresource, cookie,
 	// localStorage, Service Worker registration, WebSocket through proxy.
-	if err := b.Ensure(context.Background(), "g-profile-a", proxyURL, "", "g-test"); err != nil {
+	if err := b.Ensure(context.Background(), "g-profile-a", proxyURL, caCertPath, "g-test"); err != nil {
 		t.Fatalf("Ensure profile A: %v", err)
 	}
-	if err := b.Navigate(context.Background(), "goto", fmt.Sprintf("http://app.target.test:%d/redir", originPort)); err != nil {
+	if err := b.Navigate(context.Background(), "goto", fmt.Sprintf("https://app.target.test:%d/redir", originPort)); err != nil {
 		t.Fatalf("Navigate allowed: %v", err)
 	}
 	waitEval("document.body.innerText", "ORIGIN_OK")
+	if got := eval("String(window.isSecureContext)"); got != "true" {
+		t.Fatalf("origin is not a secure context (isSecureContext=%s, __sw=%s); Service Worker cannot register", got, eval("window.__sw || ''"))
+	}
 	waitEval("window.__wsmsg || ''", "echo:ping")
 	if got := eval("document.cookie"); !strings.Contains(got, "gprobe=profile-a") {
 		t.Errorf("profile A cookie = %q", got)
@@ -185,17 +212,17 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 	// Loopback must traverse the proxy (bypass removed), not go direct:
 	// the proxy audit log must record the 127.0.0.1 request.
 	before := auditBuf.Len()
-	_ = b.Navigate(context.Background(), "goto", fmt.Sprintf("http://127.0.0.1:%d/", originPort))
+	_ = b.Navigate(context.Background(), "goto", fmt.Sprintf("https://127.0.0.1:%d/", originPort))
 	waitEval("document.body.innerText", "ORIGIN_OK")
 	if !strings.Contains(auditBuf.String()[before:], "127.0.0.1") {
 		t.Errorf("loopback navigation did not traverse proxy; audit tail: %s", auditBuf.String()[before:])
 	}
 
 	// Profile B: same origin, none of profile A's state.
-	if err := b.Ensure(context.Background(), "g-profile-b", proxyURL, "", "g-test"); err != nil {
+	if err := b.Ensure(context.Background(), "g-profile-b", proxyURL, caCertPath, "g-test"); err != nil {
 		t.Fatalf("Ensure profile B: %v", err)
 	}
-	if err := b.Navigate(context.Background(), "goto", fmt.Sprintf("http://app.target.test:%d/", originPort)); err != nil {
+	if err := b.Navigate(context.Background(), "goto", fmt.Sprintf("https://app.target.test:%d/", originPort)); err != nil {
 		t.Fatalf("Navigate profile B: %v", err)
 	}
 	waitEval("document.body.innerText", "ORIGIN_OK")
@@ -227,6 +254,49 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 	if !strings.Contains(auditBuf.String(), `"decision":"deny"`) {
 		t.Errorf("proxy audit log lacks deny decision:\n%s", auditBuf.String())
 	}
+}
+
+// e2eTestCert mints a self-signed CA certificate for app.target.test and
+// 127.0.0.1, writes its PEM to a temp file (the caCertPath production
+// Ensure turns into Chromium's SPKI pin) and returns it with the serving
+// tls.Certificate. Test-only material; never a real credential.
+func e2eTestCert(t *testing.T) (string, tls.Certificate) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "app.target.test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		DNSNames:              []string{"app.target.test"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(t.TempDir(), "e2e-origin-ca.pem")
+	if err := os.WriteFile(caPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return caPath, pair
 }
 
 func freePort(t *testing.T) int {

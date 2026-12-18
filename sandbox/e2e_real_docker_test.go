@@ -21,13 +21,16 @@ import (
 // Dockerfile.egress-proxy, the containers/networks/policy are created by the
 // production DockerBackend, and every assertion is an observed network
 // result inside the worker container. The worker image is a minimal test
-// image (same pinned Debian base as Dockerfile.worker, only the probe tools)
+// image (same pinned Debian base as Dockerfile.worker, only the probe tools
+// plus the real artex-exec-wrap built from this repo exactly as
+// Dockerfile.worker builds it — the production backend spec runs it as PID 1
+// and wraps every exec with it, so a probe image without it cannot start)
 // because the network behaviour under test comes from the backend container
 // spec and the proxy, not from worker tooling; the shipped worker image's
-// contents remain covered by the opt-in containment E2E.
+// remaining contents remain covered by the opt-in containment E2E.
 
 const (
-	e2eWorkerImage = "artex-worker:e2e-g"
+	e2eWorkerImage = "artex-worker:e2e-g2"
 	e2eProxyImage  = "artex-egress-proxy:e2e-g"
 )
 
@@ -77,20 +80,39 @@ func TestRealDockerControlledDNSAndEgress(t *testing.T) {
 			"-f", filepath.Join(repoRoot, "Dockerfile.egress-proxy"),
 			"-t", e2eProxyImage, repoRoot)
 	})
-	// Minimal probe worker: same pinned base digest as Dockerfile.worker.
+	// Minimal probe worker: same pinned base digest as Dockerfile.worker,
+	// plus the real artex-exec-wrap built from this repo the same way
+	// Dockerfile.worker builds it (pinned Go builder, static binary at
+	// /usr/local/bin/artex-exec-wrap). The production DockerBackend spec
+	// starts the worker with `artex-exec-wrap --init` as PID 1 and wraps
+	// every exec with it, so the probe image must carry the real binary —
+	// the first CI run of this test failed exactly there (OCI create:
+	// stat /usr/local/bin/artex-exec-wrap: no such file).
 	workerDockerfile := `
+FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS wrap-build
+WORKDIR /src
+ARG TARGETOS=linux
+ARG TARGETARCH
+COPY go.mod go.sum ./
+COPY cmd/artex-exec-wrap/ ./cmd/artex-exec-wrap/
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
+
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bash ca-certificates curl dnsutils netcat-openbsd python3 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 exec && useradd -u 10001 -g 10001 -d /home/exec -m -s /bin/bash exec \
     && mkdir -p /workspace && chown 10001:10001 /workspace
+COPY --from=wrap-build /out/artex-exec-wrap /usr/local/bin/artex-exec-wrap
+RUN chmod 0755 /usr/local/bin/artex-exec-wrap
 USER 10001:10001
 WORKDIR /workspace
 CMD ["sleep", "infinity"]
 `
 	buildImageIfMissing(t, cli, e2eWorkerImage, func(ctx context.Context) *exec.Cmd {
-		cmd := exec.CommandContext(ctx, cli, "build", "-q", "-t", e2eWorkerImage, "-")
+		// Build context is the repo root so the wrap stage can COPY the
+		// real cmd/artex-exec-wrap sources; Dockerfile comes from stdin.
+		cmd := exec.CommandContext(ctx, cli, "build", "-q", "-t", e2eWorkerImage, "-f", "-", repoRoot)
 		cmd.Stdin = strings.NewReader(workerDockerfile)
 		return cmd
 	})
