@@ -19,10 +19,15 @@ cat > "$TMP/bin/docker" <<'EOF'
 if [ "$1 $2" = "compose version" ]; then echo "Docker Compose version v2.0.0"; exit 0; fi
 # psql migration-version probe: answer like an empty schema_migrations.
 case "$*" in *schema_migrations*) echo "unknown"; exit 0 ;; esac
-# restore.sh target probe: answer like an empty database.
-case "$*" in *pg_tables*) echo "0"; exit 0 ;; esac
-# restore.sh database load: capture the exact stream psql would receive.
-case "$*" in *ON_ERROR_STOP*) cat > "${FAKE_LOAD_CAPTURE:-/dev/null}"; exit 0 ;; esac
+# restore.sh target probe: answer like an empty database unless the test
+# asks for a non-empty one (objects in any schema, not just public tables).
+case "$*" in *artex-restore-emptiness*) echo "${FAKE_DB_OBJECTS:-0}"; exit 0 ;; esac
+# restore.sh database load: capture the exact stream psql would receive,
+# or fail like a rolled-back load when the test asks.
+case "$*" in *ON_ERROR_STOP*)
+  cat > "${FAKE_LOAD_CAPTURE:-/dev/null}"
+  if [ -n "${FAKE_LOAD_FAIL:-}" ]; then echo "ERROR: simulated load failure" >&2; exit 3; fi
+  exit 0 ;; esac
 cat "$FAKE_DUMP"
 EOF
 chmod +x "$TMP/bin/docker"
@@ -215,5 +220,130 @@ grep -qx '\\unrestrict not-a-meta-command' "$FAKE_LOAD_CAPTURE" \
   || fail "restore modified the dump artifact; manifest checksum would break"
 gzip -dc "$DB2" | grep -q '^SET transaction_timeout' \
   || fail "artifact lost its original header lines"
+
+# 10. Archive member types/links (F1): keys/ must be regular files only;
+#     data/ links must provably stay inside data/. Manifests honestly hash
+#     the hostile archives, so only member validation can refuse them.
+make_hostile_set() { # $1=dir $2=python tarfile body building keys/data members
+  mkdir -p "$1"; chmod 700 "$1"
+  cp "$SRC"/backups/artex-db-*.sql.gz "$1/"
+  python3 - "$1" <<PYEOF
+import tarfile, io, sys
+out = sys.argv[1]
+def add(tf, name, type_, linkname="", data=b""):
+    ti = tarfile.TarInfo(name)
+    ti.type = type_; ti.linkname = linkname; ti.size = len(data); ti.mode = 0o600
+    tf.addfile(ti, io.BytesIO(data) if data else None)
+$2
+PYEOF
+  chmod 600 "$1"/*
+  {
+    echo "format=1"; echo "created_at=20200101T000000Z"; echo "quiesced=0"
+    echo "with_data=1"; echo "migration_version=unknown"
+    for f in "$1"/artex-db-* "$1"/artex-keys-* "$1"/artex-data-*; do
+      [ -f "$f" ] || continue
+      echo "artifact=$(basename "$f") sha256=$(sha256sum "$f" | cut -d' ' -f1) size=$(wc -c < "$f" | tr -d ' ')"
+    done
+  } > "$1/artex-manifest-20200101T000000Z.txt"
+  chmod 600 "$1/artex-manifest-20200101T000000Z.txt"
+}
+hostile_refused() { # $1=dir $2=expected message fragment $3=label
+  if (cd "$SRC" && bash scripts/restore.sh \
+        --manifest "$1/artex-manifest-20200101T000000Z.txt" \
+        --target-dir "$TMP/th-$3" >"$TMP/th-$3.log" 2>&1); then
+    fail "hostile archive restored: $3"
+  fi
+  grep -q "$2" "$TMP/th-$3.log" || fail "hostile $3 not identified: $(cat "$TMP/th-$3.log")"
+  [ ! -e "$TMP/th-$3/keys" ] || fail "hostile $3 partially restored"
+}
+make_hostile_set "$TMP/h-symlink-keys" '
+with tarfile.open(out + "/artex-keys-20200101T000000Z.tar.gz", "w:gz") as tf:
+    add(tf, "keys", tarfile.DIRTYPE)
+    add(tf, "keys/secret.key", tarfile.SYMTYPE, "/etc/passwd")
+with tarfile.open(out + "/artex-data-20200101T000000Z.tar.gz", "w:gz") as tf:
+    add(tf, "data", tarfile.DIRTYPE)
+    add(tf, "data/file.txt", tarfile.REGTYPE, data=b"x\n")'
+hostile_refused "$TMP/h-symlink-keys" 'link in keys' symlink-keys
+make_hostile_set "$TMP/h-fifo-keys" '
+with tarfile.open(out + "/artex-keys-20200101T000000Z.tar.gz", "w:gz") as tf:
+    add(tf, "keys", tarfile.DIRTYPE)
+    add(tf, "keys/secret.key", tarfile.FIFOTYPE)
+with tarfile.open(out + "/artex-data-20200101T000000Z.tar.gz", "w:gz") as tf:
+    add(tf, "data", tarfile.DIRTYPE)
+    add(tf, "data/file.txt", tarfile.REGTYPE, data=b"x\n")'
+hostile_refused "$TMP/h-fifo-keys" 'special file' fifo-keys
+make_hostile_set "$TMP/h-escape-data" '
+with tarfile.open(out + "/artex-keys-20200101T000000Z.tar.gz", "w:gz") as tf:
+    add(tf, "keys", tarfile.DIRTYPE)
+    add(tf, "keys/secret.key", tarfile.REGTYPE, data=b"secret-canary\n")
+with tarfile.open(out + "/artex-data-20200101T000000Z.tar.gz", "w:gz") as tf:
+    add(tf, "data", tarfile.DIRTYPE)
+    add(tf, "data/escape", tarfile.SYMTYPE, "../../etc/passwd")'
+hostile_refused "$TMP/h-escape-data" 'escaping data' escape-data
+make_hostile_set "$TMP/h-hardlink-data" '
+with tarfile.open(out + "/artex-keys-20200101T000000Z.tar.gz", "w:gz") as tf:
+    add(tf, "keys", tarfile.DIRTYPE)
+    add(tf, "keys/secret.key", tarfile.REGTYPE, data=b"secret-canary\n")
+with tarfile.open(out + "/artex-data-20200101T000000Z.tar.gz", "w:gz") as tf:
+    add(tf, "data", tarfile.DIRTYPE)
+    add(tf, "data/escape", tarfile.LNKTYPE, "/etc/passwd")'
+hostile_refused "$TMP/h-hardlink-data" 'escaping data' hardlink-data
+# A data/ symlink that provably stays inside data/ is legitimate.
+make_hostile_set "$TMP/h-ok-data" '
+with tarfile.open(out + "/artex-keys-20200101T000000Z.tar.gz", "w:gz") as tf:
+    add(tf, "keys", tarfile.DIRTYPE)
+    add(tf, "keys/secret.key", tarfile.REGTYPE, data=b"secret-canary\n")
+with tarfile.open(out + "/artex-data-20200101T000000Z.tar.gz", "w:gz") as tf:
+    add(tf, "data", tarfile.DIRTYPE)
+    add(tf, "data/sub", tarfile.DIRTYPE)
+    add(tf, "data/sub/file.txt", tarfile.REGTYPE, data=b"artifact-bytes\n")
+    add(tf, "data/link.txt", tarfile.SYMTYPE, "sub/file.txt")'
+(cd "$SRC" && bash scripts/restore.sh \
+    --manifest "$TMP/h-ok-data/artex-manifest-20200101T000000Z.txt" \
+    --target-dir "$TMP/th-ok" >"$TMP/th-ok.log" 2>&1) \
+  || fail "internal data symlink refused: $(cat "$TMP/th-ok.log")"
+[ "$(readlink "$TMP/th-ok/data/link.txt")" = "sub/file.txt" ] \
+  || fail "internal data symlink not restored as a link"
+
+# 11. Non-empty target database (F2/F3): refused at preflight, before any
+#     file modification; --force-db no longer exists.
+export FAKE_DB_OBJECTS=3
+if restore --target-dir "$TMP/t11" --restore-db >"$TMP/t11.log" 2>&1; then
+  fail "restore into non-empty database reported success"
+fi
+grep -q 'already holds 3 user objects' "$TMP/t11.log" || fail "non-empty DB not identified: $(cat "$TMP/t11.log")"
+[ ! -e "$TMP/t11/keys" ] || fail "files were modified before DB preflight refusal"
+unset FAKE_DB_OBJECTS
+if restore --target-dir "$TMP/t11" --restore-db --force-db >"$TMP/t11b.log" 2>&1; then
+  fail "--force-db still accepted"
+fi
+grep -q 'force-db was removed' "$TMP/t11b.log" || fail "--force-db removal not explained"
+
+# 12. Database load failure rolls the file trees back (F2): the live
+#     install returns exactly as it was, new trees kept aside.
+mkdir -p "$TMP/t12/keys"
+printf 'live-key\n' > "$TMP/t12/keys/secret.key"
+export FAKE_LOAD_FAIL=1
+if restore --target-dir "$TMP/t12" --force --restore-db >"$TMP/t12.log" 2>&1; then
+  fail "failed database load reported success"
+fi
+unset FAKE_LOAD_FAIL
+grep -q 'rolled back' "$TMP/t12.log" || fail "rollback not reported: $(cat "$TMP/t12.log")"
+grep -qx 'live-key' "$TMP/t12/keys/secret.key" \
+  || fail "live install not rolled back after DB load failure"
+failed=$(echo "$TMP"/t12/keys.failed-restore-*/secret.key)
+grep -qx 'secret-canary' "$failed" || fail "new tree not preserved aside after rollback"
+
+# 13. ARTEX_SECRET_KEY only in .env satisfies the encrypted-dump pre-check
+#     (without the value ever being printed).
+printf 'ARTEX_SECRET_KEY=env-file-canary\n' > "$SRC/.env"
+(cd "$SRC" && env -u ARTEX_SECRET_KEY bash scripts/restore.sh \
+    --manifest "$TMP/nokey/artex-manifest-20200101T000000Z.txt" \
+    --target-dir "$TMP/t13" --verify-only >"$TMP/t13.log" 2>&1) \
+  || fail "secret key in .env not accepted: $(cat "$TMP/t13.log")"
+if grep -q 'env-file-canary' "$TMP/t13.log"; then
+  fail "secret key value leaked into restore output"
+fi
+rm -f "$SRC/.env"
 
 echo "restore tests passed"

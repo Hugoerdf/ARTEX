@@ -74,9 +74,25 @@ scripts/restore.sh --manifest backups/artex-manifest-<ts>.txt --verify-only
 scripts/restore.sh --manifest backups/artex-manifest-<ts>.txt --restore-db
 ```
 
+Archive members are validated before extraction: only `keys/` or `data/`
+paths (no absolute paths, no `..`); `keys/` holds regular files and
+directories only — symlinks, hard links and special files (devices, FIFOs)
+are refused — and `data/` links must provably resolve inside `data/`.
+Extraction never preserves archive owners or privileged permissions;
+controlled permissions are applied afterwards. A dump holding encrypted
+secrets (`enc:v1:`) requires the keys artifact or `ARTEX_SECRET_KEY`
+(environment or `.env`).
+
 `--restore-db` loads the dump in a single transaction with `ON_ERROR_STOP`
-(a failed load rolls back) and refuses a non-empty target database without
-`--force-db`. Client/server version skew is tolerated for the header lines
+(a failed load rolls back). The target database must be empty — no user
+objects in any schema, not just `public` — and there is deliberately no
+`--force-db` (it never truly replaced a database; restore into a new empty
+database, keep the previous one, and point ARTEX at the new one). All
+database preflight checks (Compose present, Postgres reachable,
+permissions, emptiness) and full staging extraction/validation run before
+any file is modified; if the load then fails, the file trees are rolled
+back to their pre-restore state, so files and database never end up
+silently mismatched. Client/server version skew is tolerated for the header lines
 only newer `pg_dump` emits (`SET transaction_timeout`, `\restrict` /
 `\unrestrict`): restore filters exactly those from the load stream so an
 older server (e.g. PostgreSQL 16) accepts a dump taken with a newer client,
@@ -96,6 +112,19 @@ gunzip -c backups/artex-db-<ts>.sql.gz | docker compose exec -T postgres \
 Back up the key directory as well: without it, JWTs cannot be verified and sealed
 secrets cannot be decrypted. Keep it outside the database backup but under the same
 access controls.
+
+Known pending hardening (tracked, not yet implemented): the manifest is
+integrity evidence, not authenticity — per-artifact SHA-256 detects
+corruption relative to the manifest, but whoever can replace an archive
+and the manifest together can recompute hashes; a manifest signature/HMAC
+with the authentication key stored separately from the backup set is still
+owed. The backup set itself is not encrypted at rest (mode 0600 plus the
+encrypted-volume requirement above; `0600` is not encryption). `--quiesce`
+stops the `artex` service, but proof that every writer (workers, MCP
+components with independent lifecycles) has stopped is still owed before
+calling a quiesced backup fully consistent. The shell regression tests
+(`scripts/test-backup.sh`, `scripts/test-restore.sh`) are not yet wired
+into CI, and `scripts/restore.sh` is not yet in the CI ShellCheck list.
 
 Schema migrations are forward-only (`db/migrations/`, rules in `db/db.go`): there are
 no down migrations. An older binary refuses to start against a database that has a
