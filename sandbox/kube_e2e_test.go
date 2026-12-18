@@ -15,7 +15,7 @@ import (
 
 // TestKubeSandboxE2E drives a real artex-runner deployed by the Helm chart with
 // backend=kubernetes, through its HTTP API, and inspects the cluster with kubectl.
-// scripts/k3d-e2e.sh sets everything up. Enable with:
+// scripts/e2e-g.sh kube runs it. Enable with:
 //
 //	ARTEX_SANDBOX_KUBE_E2E=1
 //	ARTEX_RUNNER_TOKEN=...                   (the release's ARTEX_RUNNER_TOKEN)
@@ -24,7 +24,7 @@ import (
 //	ARTEX_E2E_INTERNET=1                     (optional: test allowed egress to example.com)
 func TestKubeSandboxE2E(t *testing.T) {
 	if os.Getenv("ARTEX_SANDBOX_KUBE_E2E") != "1" {
-		t.Skip("set ARTEX_SANDBOX_KUBE_E2E=1 (see scripts/k3d-e2e.sh)")
+		t.Skip("set ARTEX_SANDBOX_KUBE_E2E=1 (see scripts/e2e-g.sh kube)")
 	}
 	ns := envDefault("ARTEX_E2E_NAMESPACE", "artex")
 	kctx := os.Getenv("ARTEX_E2E_KUBECONTEXT")
@@ -242,6 +242,45 @@ func TestKubeSandboxE2E(t *testing.T) {
 		// Scope change replaced the proxy; the worker kept its workspace.
 		if r := sh(t, `cat sub/f.txt`); r.Stdout != "persisted\n" {
 			t.Errorf("workspace lost across scope change: %+v", r)
+		}
+	})
+
+	// Delivery A on Kubernetes: the worker must not resolve names itself —
+	// not via kube-dns, not via a public resolver, not over IPv6. Names only
+	// reach the egress proxy, which refuses out-of-scope names before
+	// resolving. No internet access is required for these assertions.
+	t.Run("controlled DNS", func(t *testing.T) {
+		r := sh(t, `cat /etc/resolv.conf`)
+		if strings.Contains(r.Stdout, "kube-dns") || !strings.Contains(r.Stdout, "nameserver 127.0.0.1") {
+			t.Errorf("worker resolv.conf is not the dead resolver: %q", r.Stdout)
+		}
+		if r := sh(t, `getent hosts example.com >/dev/null 2>&1 && echo RESOLVED || echo FAILED`); !strings.Contains(r.Stdout, "FAILED") {
+			t.Errorf("worker resolved a name locally: %q", r.Stdout)
+		}
+		r = sh(t, `python3 - <<'PY'
+import socket, struct
+q = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+for part in "example.com".split("."):
+    q += bytes([len(part)]) + part.encode()
+q += b"\x00" + struct.pack(">HH", 1, 1)
+def udp(family, addr):
+    s = socket.socket(family, socket.SOCK_DGRAM)
+    s.settimeout(2)
+    try:
+        s.sendto(q, addr)
+        s.recvfrom(512)
+        return "ANSWERED"
+    except Exception:
+        return "NO_ANSWER"
+    finally:
+        s.close()
+print("PUBLIC_UDP=" + udp(socket.AF_INET, ("8.8.8.8", 53)))
+print("IPV6=" + udp(socket.AF_INET6, ("2606:4700:4700::1111", 53, 0, 0)))
+PY`)
+		for _, want := range []string{"PUBLIC_UDP=NO_ANSWER", "IPV6=NO_ANSWER"} {
+			if !strings.Contains(r.Stdout, want) {
+				t.Errorf("direct DNS query escaped the worker, missing %q in %q", want, r.Stdout)
+			}
 		}
 	})
 
