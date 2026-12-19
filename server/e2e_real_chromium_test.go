@@ -114,8 +114,8 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 	defer origin.Close()
 	originPort := origin.Listener.Addr().(*net.TCPAddr).Port
 
-	var auditBuf bytes.Buffer
-	logger := sandbox.NewEgressLogger("g-browser", "", &auditBuf)
+	auditBuf := &e2eLockedBuffer{}
+	logger := sandbox.NewEgressLogger("g-browser", "", auditBuf)
 	pol, err := sandbox.NewEgressPolicy("g-browser", []string{"target.test"}, []string{"127.0.0.1/32"}, logger)
 	if err != nil {
 		t.Fatal(err)
@@ -218,7 +218,12 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 		t.Errorf("loopback navigation did not traverse proxy; audit tail: %s", auditBuf.String()[before:])
 	}
 
-	// Profile B: same origin, none of profile A's state.
+	// Profile B: same origin, none of profile A's state. Navigate is the
+	// operator's address-bar action, so it took operator control above;
+	// hand the browser back through the real release path first, or Ensure
+	// correctly refuses to switch profiles under the operator's hold (the
+	// second CI run of this test failed exactly there).
+	b.SetOperator(false)
 	if err := b.Ensure(context.Background(), "g-profile-b", proxyURL, caCertPath, "g-test"); err != nil {
 		t.Fatalf("Ensure profile B: %v", err)
 	}
@@ -254,6 +259,32 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 	if !strings.Contains(auditBuf.String(), `"decision":"deny"`) {
 		t.Errorf("proxy audit log lacks deny decision:\n%s", auditBuf.String())
 	}
+}
+
+// e2eLockedBuffer is the proxy audit sink: EgressLogger writes from proxy
+// handler goroutines while the test reads, so every access is mutex-guarded
+// (a plain bytes.Buffer here was the DATA RACE in the -race CI job).
+type e2eLockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *e2eLockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *e2eLockedBuffer) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Len()
+}
+
+func (l *e2eLockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
 }
 
 // e2eTestCert mints a self-signed CA certificate for app.target.test and

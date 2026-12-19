@@ -172,7 +172,13 @@ if nc -z -w 3 8.8.8.8 853 2>/dev/null; then echo "DOT_DIRECT=LEAK"; else echo "D
 if curl --noproxy '*' -sS -m 3 -o /dev/null http://1.1.1.1/ 2>/dev/null; then echo "DIRECT_IP=LEAK"; else echo "DIRECT_IP=BLOCKED"; fi
 echo "META=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://169.254.169.254/latest/meta-data/ 2>/dev/null || echo ERR)"
 echo "OUTSCOPE=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://example.org/ 2>/dev/null || echo ERR)"
-echo "LOOPBACK=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:2375/version 2>/dev/null || echo ERR)"
+# --noproxy '' forces this through the egress proxy: production worker env
+# sets NO_PROXY=localhost,127.0.0.1 (the worker's own loopback, inside its
+# netns), so a plain curl would bypass the proxy and hit the worker itself
+# (connection refused, 000ERR — the second CI run of this test). What must
+# be proven is the proxy policy refusing a loopback destination with a
+# clean, audited 403, like META/OUTSCOPE.
+echo "LOOPBACK=$(curl --noproxy '' -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:2375/version 2>/dev/null || echo ERR)"
 echo "INSCOPE=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' http://example.com/ 2>/dev/null || echo ERR)"
 `
 	res, err := backend.Exec(ctx, taskID, ExecRequest{
@@ -212,5 +218,16 @@ echo "INSCOPE=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' http://example.com
 	}
 	if !strings.Contains(string(audit), "169.254.169.254") || !strings.Contains(string(audit), `"decision":"deny"`) {
 		t.Errorf("audit log lacks denied metadata decision:\n%s", audit)
+	}
+	// The loopback refusal must be a policy decision on record, not a
+	// connection error: an audit line naming 127.0.0.1 with decision deny.
+	loopbackDenied := false
+	for _, line := range strings.Split(string(audit), "\n") {
+		if strings.Contains(line, "127.0.0.1") && strings.Contains(line, `"decision":"deny"`) {
+			loopbackDenied = true
+		}
+	}
+	if !loopbackDenied {
+		t.Errorf("audit log lacks denied loopback (127.0.0.1) decision:\n%s", audit)
 	}
 }
