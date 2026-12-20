@@ -304,6 +304,11 @@ with tarfile.open(out + "/artex-data-20200101T000000Z.tar.gz", "w:gz") as tf:
   || fail "internal data symlink refused: $(cat "$TMP/th-ok.log")"
 [ "$(readlink "$TMP/th-ok/data/link.txt")" = "sub/file.txt" ] \
   || fail "internal data symlink not restored as a link"
+# The hostile-set builder archives directories as mode 0600; restore must
+# apply controlled permissions so the owner can traverse/clean the tree
+# (a non-root owner otherwise cannot even readlink inside data/).
+[ "$(mode "$TMP/th-ok/data")" = 700 ] || fail "data dir mode $(mode "$TMP/th-ok/data"), want 700"
+[ "$(mode "$TMP/th-ok/data/sub")" = 700 ] || fail "data/sub dir mode $(mode "$TMP/th-ok/data/sub"), want 700"
 
 # 11. Non-empty target database (F2/F3): refused at preflight, before any
 #     file modification; --force-db no longer exists.

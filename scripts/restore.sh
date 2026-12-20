@@ -268,11 +268,22 @@ chmod 700 "$STAGE"
 [ -n "$KEYS_FILE" ] && tar --no-same-owner --no-same-permissions -xzf "$KEYS_FILE" -C "$STAGE"
 [ -n "$DATA_FILE" ] && tar --no-same-owner --no-same-permissions -xzf "$DATA_FILE" -C "$STAGE"
 if [ -d "$STAGE/keys" ]; then
-  find "$STAGE/keys" -type d -exec chmod 700 {} +
+  # Per-directory chmod (not batched): an archive directory restored
+  # without owner execute (e.g. mode 0600) must be fixed before find
+  # tries to descend into it, or traversal fails for a non-root owner.
+  find "$STAGE/keys" -type d -exec chmod 700 {} \;
   find "$STAGE/keys" -type f -exec chmod 600 {} +
 fi
-# Strip setuid/setgid bits anywhere in restored data.
-[ -d "$STAGE/data" ] && find "$STAGE/data" -perm /6000 -exec chmod a-s {} + 2>/dev/null || true
+if [ -d "$STAGE/data" ]; then
+  # Controlled permissions: guarantee owner access (archive modes like
+  # 0600 on directories would otherwise restore an unusable tree whose
+  # links cannot even be read, and which cleanup cannot remove), without
+  # widening group/world access beyond the umask-masked extraction.
+  find "$STAGE/data" -type d -exec chmod u+rwx {} \;
+  find "$STAGE/data" -type f -exec chmod u+rw {} +
+  # Strip setuid/setgid bits anywhere in restored data.
+  find "$STAGE/data" -perm /6000 -exec chmod a-s {} + 2>/dev/null || true
+fi
 # Refuse up front if either tree would need --force, so a half-restore
 # (keys swapped, data refused) cannot happen.
 for name in keys data; do
