@@ -148,7 +148,15 @@ func TestLinkAdvisorFileChannel(t *testing.T) {
 			}
 			time.Sleep(time.Millisecond)
 		}
-		os.WriteFile(filepath.Join(dir, "req-1.response.json"),
+		// Simulate a non-atomic writer: the file exists empty first, then
+		// partial, then complete. Await must keep polling through both
+		// (CI once returned the empty response instead).
+		p := filepath.Join(dir, "req-1.response.json")
+		os.WriteFile(p, nil, 0o600)
+		time.Sleep(20 * time.Millisecond)
+		os.WriteFile(p, []byte(`{"request_id":"req-1","recommendations":["check`), 0o600)
+		time.Sleep(20 * time.Millisecond)
+		os.WriteFile(p,
 			[]byte(`{"request_id":"req-1","recommendations":["check session fixation"]}`), 0o600)
 	}()
 	var link string

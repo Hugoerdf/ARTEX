@@ -148,6 +148,7 @@ type sharedBrowser struct {
 
 	mu           sync.Mutex
 	cmd          *exec.Cmd
+	exited       <-chan struct{} // closed when cmd.Wait returns
 	conn         *cdpConn
 	cdpProxy     *cdpProxy
 	profileScope string // isolated per-task / per-session scope
@@ -506,7 +507,7 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	}
 
 	b.mu.Lock()
-	b.cmd, b.conn, b.profileScope, b.proxy, b.caSPKI = cmd, conn, scope, proxy, caSPKI
+	b.cmd, b.exited, b.conn, b.profileScope, b.proxy, b.caSPKI = cmd, exited, conn, scope, proxy, caSPKI
 	b.pages = map[string]*sbPage{}
 	b.sessions = map[string]string{}
 	b.captcha = map[string]sbCaptcha{}
@@ -582,7 +583,7 @@ func (b *sharedBrowser) watch(cmd *exec.Cmd, conn *cdpConn, exited <-chan struct
 	b.mu.Lock()
 	var proxyToClose *cdpProxy
 	if b.conn == conn {
-		b.conn, b.cmd = nil, nil
+		b.conn, b.cmd, b.exited = nil, nil, nil
 		b.netGuard, b.guardID = nil, ""
 		proxyToClose, b.cdpProxy = b.cdpProxy, nil
 		b.pages = map[string]*sbPage{}
@@ -604,8 +605,8 @@ func (b *sharedBrowser) watch(cmd *exec.Cmd, conn *cdpConn, exited <-chan struct
 
 func (b *sharedBrowser) stopLocked() {
 	b.mu.Lock()
-	conn, cmd, prx := b.conn, b.cmd, b.cdpProxy
-	b.conn, b.cmd, b.cdpProxy = nil, nil, nil
+	conn, cmd, exited, prx := b.conn, b.cmd, b.exited, b.cdpProxy
+	b.conn, b.cmd, b.exited, b.cdpProxy = nil, nil, nil, nil
 	b.mu.Unlock()
 	if prx != nil {
 		prx.Close()
@@ -616,6 +617,14 @@ func (b *sharedBrowser) stopLocked() {
 	}
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
+	}
+	// Wait for the process to actually exit (bounded) so callers can
+	// remove the profile directory without racing Chromium's writes.
+	if exited != nil {
+		select {
+		case <-exited:
+		case <-time.After(10 * time.Second):
+		}
 	}
 }
 

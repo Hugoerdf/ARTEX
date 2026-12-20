@@ -154,7 +154,8 @@ func (c FileLinkChannel) Await(ctx context.Context, requestID string) (ReviewRes
 	}
 	for {
 		f, err := os.Open(p)
-		if err == nil {
+		switch {
+		case err == nil:
 			resp, derr := decodeResponse(f)
 			f.Close()
 			if derr == nil {
@@ -164,9 +165,9 @@ func (c FileLinkChannel) Await(ctx context.Context, requestID string) (ReviewRes
 				!strings.Contains(derr.Error(), "unexpected end of JSON input") {
 				return ReviewResponse{}, derr
 			}
-			// empty/partial file: the reply is still being written
-		}
-		if !os.IsNotExist(err) {
+			// empty/partial file: the reply is still being written; keep
+			// polling instead of returning an empty response.
+		case !os.IsNotExist(err):
 			return ReviewResponse{}, err
 		}
 		select {
