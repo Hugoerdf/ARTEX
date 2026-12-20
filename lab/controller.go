@@ -59,6 +59,18 @@ func NewControllerWithStore(m ScopeManifest, store *FileEventStore) (*Controller
 	return c, nil
 }
 
+// Manifest returns a deep copy of the sealed manifest. Participants may
+// read their authorization; mutating the copy cannot widen scope.
+func (c *Controller) Manifest() ScopeManifest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp := c.manifest
+	cp.Targets = append([]Target(nil), c.manifest.Targets...)
+	cp.Deny = append([]Target(nil), c.manifest.Deny...)
+	cp.Capabilities = append([]string(nil), c.manifest.Capabilities...)
+	return cp
+}
+
 // ManifestHash is the sealed hash to record in the LabRun.
 func (c *Controller) ManifestHash() string { return c.hash }
 
