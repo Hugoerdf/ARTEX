@@ -105,7 +105,9 @@ type Engine struct {
 	sandboxDataDir    string
 	m                 *Manager
 	debounce          time.Duration
-	advisor           advisor.Advisor // optional consultive reviewer (Option B); nil = off
+	advisor           advisor.Advisor                           // optional consultive reviewer (Option B); nil = off
+	advisorHighRisk   bool                                      // planner rounds require a successful advisor review
+	advisorApply      func(t *Task, c advisor.Constraint) error // test seam; nil = task store
 
 	bc *Broadcaster // live activity pub/sub (SSE)
 
@@ -554,7 +556,7 @@ func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix(
 
 func NewEngine(m *Manager) *Engine {
 	enableLocalKillSubreaper()
-	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(), advisor: advisorFromEnv(),
+	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(), advisor: advisorFromEnv(), advisorHighRisk: advisorHighRiskFromEnv(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
 		runtimes: map[string]*taskRuntime{}}
@@ -1220,6 +1222,13 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			}
 		}
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+		// Advisor (Option B) hook: no-op without configuration. Ordinary
+		// reviews degrade to no advice; high-risk rounds suspend here,
+		// before any planner LLM call, when no advisor answers.
+		if e.advisorBeforePlan(ectx, t, triggers, emit) {
+			lastRoundEnd = time.Now()
+			return
+		}
 		pctx := e.withTaskSandbox(e.budgetRoundCtx(e.plannerGateContext(ectx, t, intercept.DefaultTargetWaitBound), t, false), t.ID)
 		resets := t.planResets.Load()
 		e.BeginLLMCall(t.ID)

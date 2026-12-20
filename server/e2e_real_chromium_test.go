@@ -135,12 +135,32 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
 	waitTCP(t, proxyPort)
 
+	// Own the profile root instead of t.TempDir: Chromium child processes
+	// can keep writing into the profile briefly after the main process
+	// exits, and t.TempDir's single RemoveAll then fails the whole test
+	// with "directory not empty". Retry removal for a bounded window.
+	profileRoot, err := os.MkdirTemp("", "artex-e2e-chromium-*")
+	if err != nil {
+		t.Fatal(err)
+	}
 	b := newSharedBrowser(context.Background(), sharedBrowserConfig{
 		Executable: exe,
-		ProfileDir: t.TempDir(),
+		ProfileDir: profileRoot,
 		NoSandbox:  true, // network proof only; see header comment
 	})
-	defer b.Stop()
+	t.Cleanup(func() {
+		b.Stop()
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			if err := os.RemoveAll(profileRoot); err == nil {
+				return
+			} else if time.Now().After(deadline) {
+				t.Errorf("remove profile root: %v", err)
+				return
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	})
 
 	eval := func(expr string) string {
 		t.Helper()
