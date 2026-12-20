@@ -230,4 +230,9 @@ echo "INSCOPE=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' http://example.com
 	if !loopbackDenied {
 		t.Errorf("audit log lacks denied loopback (127.0.0.1) decision:\n%s", audit)
 	}
+	if !t.Failed() {
+		// Explicit marker: CI runs without -v, so a passing real proof
+		// would otherwise be indistinguishable from a skip in the log.
+		fmt.Println("ARTEX_E2E_REAL_DOCKER=PASS")
+	}
 }

@@ -209,14 +209,21 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 		}
 	}
 
-	// Loopback must traverse the proxy (bypass removed), not go direct:
-	// the proxy audit log must record the 127.0.0.1 request.
-	before := auditBuf.Len()
+	// Loopback must traverse the proxy (bypass removed by the production
+	// --proxy-bypass-list=<-loopback> arg), not go direct: the proxy audit
+	// log must record an allow decision for host 127.0.0.1. That record
+	// cannot be asserted yet: the audit contract is one line per
+	// connection, and a CONNECT tunnel's allow line is written when its
+	// relay ends (sandbox/proxy.go handleConnect), while Chromium pools
+	// the tunnel keep-alive after the page loads — reading the audit here
+	// sees only unrelated background denials (the third CI run of this
+	// test failed exactly there). The profile-B switch below restarts the
+	// browser, closing the tunnel; the audit assertion runs after it and
+	// polls for the flushed record. A direct loopback navigation would
+	// never produce that record, so the proof is not weakened.
+	loopbackAuditFrom := auditBuf.Len()
 	_ = b.Navigate(context.Background(), "goto", fmt.Sprintf("https://127.0.0.1:%d/", originPort))
 	waitEval("document.body.innerText", "ORIGIN_OK")
-	if !strings.Contains(auditBuf.String()[before:], "127.0.0.1") {
-		t.Errorf("loopback navigation did not traverse proxy; audit tail: %s", auditBuf.String()[before:])
-	}
 
 	// Profile B: same origin, none of profile A's state. Navigate is the
 	// operator's address-bar action, so it took operator control above;
@@ -231,6 +238,28 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 		t.Fatalf("Navigate profile B: %v", err)
 	}
 	waitEval("document.body.innerText", "ORIGIN_OK")
+
+	// The profile switch restarted the browser, so profile A's pooled
+	// CONNECT tunnels are closed and their audit records flushed: the
+	// loopback navigation must now be on record as an allow for host
+	// 127.0.0.1 (see the loopback navigation above for why this could
+	// not be asserted before the restart). Poll briefly for the proxy
+	// relay goroutine to write it.
+	loopbackAudited := false
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		for _, line := range strings.Split(auditBuf.String()[loopbackAuditFrom:], "\n") {
+			if strings.Contains(line, `"host":"127.0.0.1"`) && strings.Contains(line, `"decision":"allow"`) {
+				loopbackAudited = true
+			}
+		}
+		if loopbackAudited || time.Now().After(deadline) {
+			break
+		}
+	}
+	if !loopbackAudited {
+		t.Errorf("loopback navigation did not traverse proxy; audit tail: %s", auditBuf.String()[loopbackAuditFrom:])
+	}
+
 	// State written only in profile A must not exist in profile B. (The
 	// origin re-sets gprobe on every load, so assert on the A-only keys.)
 	if got := eval(`localStorage.getItem("only-a")`); got != "<nil>" {
@@ -258,6 +287,11 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 	}
 	if !strings.Contains(auditBuf.String(), `"decision":"deny"`) {
 		t.Errorf("proxy audit log lacks deny decision:\n%s", auditBuf.String())
+	}
+	if !t.Failed() {
+		// Explicit marker: CI runs without -v, so a passing real proof
+		// would otherwise be indistinguishable from a skip in the log.
+		fmt.Println("ARTEX_E2E_REAL_CHROMIUM=PASS")
 	}
 }
 
