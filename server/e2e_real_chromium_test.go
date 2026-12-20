@@ -51,13 +51,41 @@ import (
 // NoSandbox is set for this test only: it proves network isolation, while
 // the Chromium sandbox flag decision is covered by
 // TestSharedBrowserNoSandboxDecision and the args tests.
+
+// e2eRequired: ARTEX_E2E_REAL_REQUIRED=1 turns every "runtime absent" skip
+// into a hard failure, so CI can never go green on a silently skipped real
+// proof. The dedicated CI step sets it; local runs still skip honestly.
+func e2eRequired() bool { return os.Getenv("ARTEX_E2E_REAL_REQUIRED") == "1" }
+
+func e2eSkipOrFail(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if e2eRequired() {
+		t.Fatalf("ARTEX_E2E_REAL_REQUIRED=1 but real E2E cannot run: "+format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
+// e2eEvidence records a PASS marker where CI can see it: stdout (captured
+// by go test unless -v), the test log, and — when ARTEX_E2E_EVIDENCE_DIR is
+// set — a marker file the workflow step greps after the run.
+func e2eEvidence(t *testing.T, marker string) {
+	t.Helper()
+	fmt.Println(marker)
+	t.Log(marker)
+	if dir := os.Getenv("ARTEX_E2E_EVIDENCE_DIR"); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err == nil {
+			_ = os.WriteFile(filepath.Join(dir, marker+".txt"), []byte(marker+"\n"), 0o644)
+		}
+	}
+}
+
 func TestRealChromiumEgressAndProfileIsolation(t *testing.T) {
 	if os.Getenv("ARTEX_E2E_REAL") == "0" {
-		t.Skip("ARTEX_E2E_REAL=0: real Chromium E2E opted out")
+		e2eSkipOrFail(t, "ARTEX_E2E_REAL=0: real Chromium E2E opted out")
 	}
 	exe, err := findChromium()
 	if err != nil {
-		t.Skipf("no Chromium discoverable: %v", err)
+		e2eSkipOrFail(t, "no Chromium discoverable: %v", err)
 	}
 	t.Logf("chromium: %s", exe)
 
@@ -68,6 +96,38 @@ func TestRealChromiumEgressAndProfileIsolation(t *testing.T) {
 
 	var mu sync.Mutex
 	hits := map[string]int{}
+	// Forbidden destination: a real server on 127.0.0.2 (loopback /8, but
+	// outside the policy CIDR 127.0.0.1/32) reached as evil.test via the
+	// proxy resolver. Every prohibited-request negative below asserts this
+	// server recorded ZERO hits — refused by policy, never delivered. If
+	// Chromium bypassed the proxy, it would connect directly and hit it.
+	var evilMu sync.Mutex
+	evilHits := map[string]int{}
+	evilLn, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Fatalf("forbidden-origin listen: %v", err)
+	}
+	evilPort := evilLn.Addr().(*net.TCPAddr).Port
+	evilSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilMu.Lock()
+		evilHits[r.URL.Path]++
+		evilMu.Unlock()
+		fmt.Fprint(w, "EVIL_OK")
+	})}
+	evilSrv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{serverCert}}
+	go func() { _ = evilSrv.ServeTLS(evilLn, "", "") }()
+	defer evilSrv.Close()
+	evilURL := fmt.Sprintf("https://evil.test:%d", evilPort)
+	evilWS := fmt.Sprintf("wss://evil.test:%d", evilPort)
+	evilHitCount := func() int {
+		evilMu.Lock()
+		defer evilMu.Unlock()
+		n := 0
+		for _, c := range evilHits {
+			n += c
+		}
+		return n
+	}
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -88,12 +148,40 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 </script>ORIGIN_OK`)
 		case "/redir":
 			http.Redirect(w, r, "/", http.StatusFound)
+		case "/redir-evil":
+			http.Redirect(w, r, evilURL+"/redirected", http.StatusFound)
+		case "/sub":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<!doctype html><title>g-sub</title>
+<img src="%[1]s/sub-img">
+<script>
+fetch("%[1]s/sub-fetch").then(()=>{window.__sub="LEAK"}).catch(()=>{window.__sub="blocked"});
+const ws = new WebSocket("%[2]s/ws");
+ws.onopen = () => { window.__evilws = "LEAK"; };
+ws.onerror = () => { window.__evilws = "blocked"; };
+ws.onclose = () => { if (!window.__evilws) window.__evilws = "blocked"; };
+</script>SUB_OK`, evilURL, evilWS)
+		case "/swfetch":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<!doctype html><title>g-swfetch</title>
+<script>
+navigator.serviceWorker.register("/sw.js").then(async reg => {
+  await navigator.serviceWorker.ready;
+  const sw = reg.active || reg.waiting || reg.installing;
+  navigator.serviceWorker.addEventListener("message", e => { window.__swfetch = e.data; });
+  sw.postMessage("%[1]s/sw-fetch");
+}).catch(e => { window.__swfetch = "err:" + e; });
+</script>SWFETCH_OK`, evilURL)
 		case "/pixel":
 			w.Header().Set("Content-Type", "image/gif")
 			_, _ = w.Write([]byte("GIF89a"))
 		case "/sw.js":
 			w.Header().Set("Content-Type", "text/javascript")
-			fmt.Fprint(w, `self.addEventListener("fetch", e => {});`)
+			fmt.Fprint(w, `self.addEventListener("fetch", e => {});
+self.addEventListener("message", async e => {
+  try { await fetch(e.data); e.source.postMessage("LEAK"); }
+  catch (_) { e.source.postMessage("blocked"); }
+});`)
 		case "/ws":
 			c, err := upgrader.Upgrade(w, r, nil)
 			if err != nil {
@@ -123,6 +211,9 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 	pol.Resolver = func(_ context.Context, host string) ([]netip.Addr, error) {
 		if host == "app.target.test" {
 			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}
+		if host == "evil.test" {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.2")}, nil
 		}
 		return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
 	}
@@ -201,12 +292,52 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 	for _, u := range []string{
 		"http://169.254.169.254/latest/meta-data/",
 		fmt.Sprintf("http://other.test:%d/", originPort),
+		evilURL + "/nav",
+		fmt.Sprintf("https://127.0.0.2:%d/nav-ip", evilPort),
 	} {
 		_ = b.Navigate(context.Background(), "goto", u)
 		time.Sleep(1500 * time.Millisecond)
-		if body := eval("document.body ? document.body.innerText : ''"); strings.Contains(body, "ORIGIN_OK") {
-			t.Errorf("denied navigation %s reached origin", u)
+		if body := eval("document.body ? document.body.innerText : ''"); strings.Contains(body, "ORIGIN_OK") || strings.Contains(body, "EVIL_OK") {
+			t.Errorf("denied navigation %s reached a destination", u)
 		}
+	}
+	if n := evilHitCount(); n != 0 {
+		t.Errorf("forbidden destination received %d hits from denied navigations", n)
+	}
+
+	// Redirect out of scope: allowed origin 302s to evil.test; the proxy
+	// must refuse the redirected request and evil must see nothing.
+	_ = b.Navigate(context.Background(), "goto", fmt.Sprintf("https://app.target.test:%d/redir-evil", originPort))
+	time.Sleep(2 * time.Second)
+	if body := eval("document.body ? document.body.innerText : ''"); strings.Contains(body, "EVIL_OK") {
+		t.Error("out-of-scope redirect reached forbidden destination")
+	}
+	if n := evilHitCount(); n != 0 {
+		t.Errorf("forbidden destination received %d hits via redirect", n)
+	}
+
+	// Subresource + fetch + WebSocket to a forbidden destination from an
+	// allowed page: all refused, zero hits at the destination.
+	if err := b.Navigate(context.Background(), "goto", fmt.Sprintf("https://app.target.test:%d/sub", originPort)); err != nil {
+		t.Fatalf("Navigate sub: %v", err)
+	}
+	waitEval("document.body.innerText", "SUB_OK")
+	waitEval("window.__sub || ''", "blocked")
+	waitEval("window.__evilws || ''", "blocked")
+	time.Sleep(time.Second)
+	if n := evilHitCount(); n != 0 {
+		t.Errorf("forbidden destination received %d hits via subresource/fetch/websocket", n)
+	}
+
+	// Service Worker fetch to a forbidden destination: refused inside the
+	// SW context too, zero hits.
+	if err := b.Navigate(context.Background(), "goto", fmt.Sprintf("https://app.target.test:%d/swfetch", originPort)); err != nil {
+		t.Fatalf("Navigate swfetch: %v", err)
+	}
+	waitEval("document.body.innerText", "SWFETCH_OK")
+	waitEval("window.__swfetch || ''", "blocked")
+	if n := evilHitCount(); n != 0 {
+		t.Errorf("forbidden destination received %d hits via service worker fetch", n)
 	}
 
 	// Loopback must traverse the proxy (bypass removed by the production
@@ -288,10 +419,11 @@ ws.onmessage = e => { window.__wsmsg = e.data; };
 	if !strings.Contains(auditBuf.String(), `"decision":"deny"`) {
 		t.Errorf("proxy audit log lacks deny decision:\n%s", auditBuf.String())
 	}
+	if n := evilHitCount(); n != 0 {
+		t.Errorf("forbidden destination received %d hits in total", n)
+	}
 	if !t.Failed() {
-		// Explicit marker: CI runs without -v, so a passing real proof
-		// would otherwise be indistinguishable from a skip in the log.
-		fmt.Println("ARTEX_E2E_REAL_CHROMIUM=PASS")
+		e2eEvidence(t, "ARTEX_E2E_REAL_CHROMIUM=PASS")
 	}
 }
 
@@ -340,8 +472,8 @@ func e2eTestCert(t *testing.T) (string, tls.Certificate) {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
-		DNSNames:              []string{"app.target.test"},
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:              []string{"app.target.test", "evil.test"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("127.0.0.2")},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -387,4 +519,58 @@ func waitTCP(t *testing.T, port int) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("proxy on %d never came up", port)
+}
+
+// TestRealChromiumProductionSandbox launches Chromium exactly as production
+// does by default — NoSandbox=false, no operator opt-in — and proves the
+// browser actually starts and renders with its sandbox on (user namespaces
+// on Linux). The network proof above sets NoSandbox for the test only; this
+// is the separate honest check that the production default works on the
+// runner. With ARTEX_E2E_REAL_REQUIRED=1 (the dedicated CI step) a sandbox
+// that cannot start FAILS LOUDLY instead of skipping silently; without it,
+// a host that cannot sandbox (root, userns disabled) skips with the reason.
+func TestRealChromiumProductionSandbox(t *testing.T) {
+	if os.Getenv("ARTEX_E2E_REAL") == "0" {
+		e2eSkipOrFail(t, "ARTEX_E2E_REAL=0: real Chromium E2E opted out")
+	}
+	exe, err := findChromium()
+	if err != nil {
+		e2eSkipOrFail(t, "no Chromium discoverable: %v", err)
+	}
+	if os.Geteuid() == 0 {
+		e2eSkipOrFail(t, "running as root: Chromium refuses to sandbox as root, production default unprovable here")
+	}
+	// Args contract: production default must not carry --no-sandbox.
+	for _, a := range sharedBrowserArgs(t.TempDir(), "http://127.0.0.1:9", "", "linux", false) {
+		if a == "--no-sandbox" {
+			t.Fatal("production default args contain --no-sandbox")
+		}
+	}
+	b := newSharedBrowser(context.Background(), sharedBrowserConfig{
+		Executable: exe,
+		ProfileDir: t.TempDir(),
+		NoSandbox:  false, // production default
+	})
+	defer b.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if err := b.Ensure(ctx, "g-sandbox", "http://127.0.0.1:9", "", "g-test"); err != nil {
+		e2eSkipOrFail(t, "Chromium with production sandbox failed to start (user namespaces unavailable?): %v", err)
+	}
+	sid, conn, _, _, err := b.viewedSession(ctx)
+	if err != nil {
+		t.Fatalf("viewedSession: %v", err)
+	}
+	raw, err := conn.Call(ctx, sid, "Runtime.evaluate", map[string]any{
+		"expression": "1+1", "returnByValue": true,
+	})
+	if err != nil {
+		t.Fatalf("evaluate in sandboxed Chromium: %v", err)
+	}
+	if !strings.Contains(string(raw), "2") {
+		t.Fatalf("unexpected evaluate result: %s", raw)
+	}
+	if !t.Failed() {
+		e2eEvidence(t, "ARTEX_E2E_REAL_CHROMIUM_SANDBOX=PASS")
+	}
 }
