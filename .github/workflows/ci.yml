@@ -130,6 +130,19 @@ jobs:
         # race detector's own allocations.
         run: go test -race -p 1 $(go list ./... | grep -v '/traffic/hookvm$')
       - run: go test ./traffic/hookvm
+      # Real E2E proofs are mandatory here, never silently skipped:
+      # REQUIRED=1 fails the step if Docker/Chromium/sandbox are absent,
+      # -v makes PASS markers visible, and the evidence files are grepped.
+      - name: real E2E proofs (required, G negatives)
+        env:
+          ARTEX_E2E_REAL_REQUIRED: "1"
+          ARTEX_E2E_EVIDENCE_DIR: ${{ runner.temp }}/artex-e2e-evidence
+        run: |
+          go test -v -count=1 -run 'TestRealDockerControlledDNSAndEgress' ./sandbox/
+          go test -v -count=1 -run 'TestRealChromiumEgressAndProfileIsolation|TestRealChromiumProductionSandbox' ./server/
+          for m in ARTEX_E2E_REAL_DOCKER=PASS ARTEX_E2E_REAL_CHROMIUM=PASS ARTEX_E2E_REAL_CHROMIUM_SANDBOX=PASS; do
+            grep -qx "$m" "$ARTEX_E2E_EVIDENCE_DIR/$m.txt"
+          done
 
   # The go job above tests the version go.mod pins. A newer Go can break the
   # suite without any change to this repository: Go 1.27's compress/flate
