@@ -362,3 +362,87 @@ func TestFilterNewerPgDumpLines(t *testing.T) {
 		}
 	}
 }
+
+// TestFilterDumpStreamConformance proves the Go mirror above and the
+// shell-side implementation (scripts/filter-dump-stream.awk, run by
+// restore.sh) produce identical output, so the round trip above proves
+// the real restore stream and the two cannot drift apart silently.
+// The only tolerated difference is awk terminating a final unterminated
+// line, which psql does not care about.
+func TestFilterDumpStreamConformance(t *testing.T) {
+	awk, err := exec.LookPath("awk")
+	if err != nil {
+		t.Skip("awk unavailable")
+	}
+	script := filepath.Join("..", "scripts", "filter-dump-stream.awk")
+	if _, err := os.Stat(script); err != nil {
+		t.Fatalf("shell filter missing: %v", err)
+	}
+	cases := map[string]string{
+		"standard header and copy": "--\n-- PostgreSQL database dump\n--\n" +
+			"\\restrict abc123\n" +
+			"SET statement_timeout = 0;\n" +
+			"SET transaction_timeout = 0;\n" +
+			"SET totally_unknown_param = 1;\n" +
+			"SELECT pg_catalog.set_config('search_path', '', false);\n" +
+			"CREATE TABLE t (v text);\n" +
+			"INSERT INTO t VALUES ('SET transaction_timeout = 0;');\n" +
+			"COPY t (v) FROM stdin;\n" +
+			"\\unrestrict not-a-meta-command\n" +
+			"\\.\n" +
+			"\\unrestrict abc123\n",
+		"crlf": "-- PostgreSQL database dump\r\n" +
+			"\\restrict abc123\r\n" +
+			"SET transaction_timeout = 0;\r\n" +
+			"CREATE TABLE t (v text);\r\n" +
+			"COPY t (v) FROM stdin;\r\n" +
+			"\\unrestrict data-row\r\n" +
+			"\\.\r\n" +
+			"\\unrestrict abc123\r\n",
+		"after header kept": "CREATE TABLE t (v text);\n" +
+			"\\restrict abc123\n" +
+			"SET transaction_timeout = 0;\n",
+		"unrestrict in header": "\\unrestrict abc123\n" +
+			"SET transaction_timeout = 0;\n" +
+			"CREATE TABLE t (v text);\n",
+		"copy terminator needs exact line": "CREATE TABLE t (v text);\n" +
+			"COPY public.t (v) FROM stdin;\n" +
+			"\\. \n" +
+			"\\unrestrict still-data\n" +
+			"\\.\n" +
+			"\\unrestrict abc123\n",
+		"leading space ends header": "  -- not a comment to the filter\n" +
+			"SET transaction_timeout = 0;\n",
+		"edge spellings": "\\restrictXYZ\n" +
+			"SET transaction_timeoutXYZ = 0;\n" +
+			"SET  transaction_timeout\t= 0;\n" +
+			"CREATE TABLE t (v text);\n",
+		"blank and set header": "\n   \n-- comment\n" +
+			"SET client_encoding = 'UTF8';\n" +
+			"\\restrict abc123\n" +
+			"SET transaction_timeout = 0;\n" +
+			"CREATE TABLE t (v text);\n",
+		"empty":              "",
+		"only dropped lines": "\\restrict abc123\nSET transaction_timeout = 0;\n",
+		"no trailing newline kept": "-- PostgreSQL database dump\n" +
+			"CREATE TABLE t (v text);",
+		"no trailing newline dropped": "CREATE TABLE t (v text);\n" +
+			"\\unrestrict abc123",
+	}
+	for name, dump := range cases {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(awk, "-f", script)
+			cmd.Stdin = strings.NewReader(dump)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("awk filter: %v", err)
+			}
+			want := string(filterNewerPgDumpLines([]byte(dump)))
+			got := string(out)
+			// awk terminates a final unterminated line; Go preserves it.
+			if got != want && got != want+"\n" {
+				t.Fatalf("shell/Go filter drift\ninput:\n%q\nawk:\n%q\ngo:\n%q", dump, got, want)
+			}
+		})
+	}
+}

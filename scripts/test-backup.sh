@@ -44,9 +44,9 @@ db=$(echo "$CASE"/backups/artex-db-*.sql.gz)
 keys=$(echo "$CASE"/backups/artex-keys-*.tar.gz)
 data=$(echo "$CASE"/backups/artex-data-*.tar.gz)
 [ -f "$db" ] && [ -f "$keys" ] && [ -f "$data" ] || fail "missing artifact in $CASE/backups"
-tar -tzf "$keys" | grep -qx 'keys/secret.key' || fail "keys archive lacks keys/secret.key"
-tar -tzf "$keys" | grep -qx 'keys/jwt.key' || fail "keys archive lacks keys/jwt.key"
-tar -xzOf "$keys" keys/secret.key | grep -qx 'secret-canary' || fail "secret.key content not archived"
+grep -qx 'keys/secret.key' < <(tar -tzf "$keys") || fail "keys archive lacks keys/secret.key"
+grep -qx 'keys/jwt.key' < <(tar -tzf "$keys") || fail "keys archive lacks keys/jwt.key"
+grep -qx 'secret-canary' < <(tar -xzOf "$keys" keys/secret.key) || fail "secret.key content not archived"
 for f in "$db" "$keys" "$data"; do
   [ "$(mode "$f")" = 600 ] || fail "$f mode $(mode "$f"), want 600"
 done
