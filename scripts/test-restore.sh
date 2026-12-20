@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# restore.sh must verify a backup set against its manifest and fail closed:
-# tampered, missing, loose-permission or corrupt artifacts restore nothing,
-# an existing install is never replaced without --force (and then only moved
-# aside), and a valid set restores keys/data with private permissions.
-# Sets are produced by the real backup.sh against a fake docker pg_dump.
+# restore.sh must verify a backup set against its HMAC-signed manifest and
+# fail closed: tampered artifacts, tampered/recomputed manifests, missing or
+# downgraded signatures, wrong/missing HMAC keys, missing, loose-permission
+# or corrupt artifacts restore nothing, an existing install is never
+# replaced without --force (and then only moved aside), and a valid set
+# restores keys/data with private permissions. Sets are produced by the
+# real backup.sh against a fake docker pg_dump.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -36,7 +38,7 @@ export PATH="$TMP/bin:$PATH"
 # Build one valid set: encrypted dump + keys + data, quiesced capture.
 SRC="$TMP/src"
 mkdir -p "$SRC/scripts" "$SRC/keys" "$SRC/data/sub"
-cp "$ROOT/scripts/backup.sh" "$ROOT/scripts/restore.sh" "$ROOT/scripts/filter-dump-stream.awk" "$SRC/scripts/"
+cp "$ROOT/scripts/backup.sh" "$ROOT/scripts/restore.sh" "$ROOT/scripts/backup-manifest-hmac.py" "$ROOT/scripts/filter-dump-stream.awk" "$SRC/scripts/"
 printf 'secret-canary\n' > "$SRC/keys/secret.key"
 printf 'jwt-canary\n' > "$SRC/keys/jwt.key"
 chmod 600 "$SRC/keys/secret.key" "$SRC/keys/jwt.key"
@@ -49,18 +51,29 @@ CREATE TABLE settings (key text, value text);
 INSERT INTO settings VALUES ('global_proxy', 'enc:v1:canary');
 SQL
 export FAKE_DUMP="$SRC/dump.sql"
-unset ARTEX_SECRET_KEY
+unset ARTEX_SECRET_KEY ARTEX_BACKUP_HMAC_KEY_FILE
+# Deterministic test-only dedicated key, separate from keys/secret.key.
+export ARTEX_BACKUP_HMAC_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
 (cd "$SRC" && bash scripts/backup.sh --with-data --quiesce >out.log 2>&1) \
   || fail "backup failed: $(cat "$SRC/out.log")"
 MANIFEST=$(echo "$SRC"/backups/artex-manifest-*.txt)
 [ -f "$MANIFEST" ] || fail "no manifest written"
-grep -q '^format=1$' "$MANIFEST" || fail "manifest lacks format=1"
+grep -q '^format=2$' "$MANIFEST" || fail "manifest lacks format=2"
+grep -q '^hmac_alg=hmac-sha256$' "$MANIFEST" || fail "manifest lacks hmac_alg"
+grep -Eq '^hmac_sha256=[0-9a-f]{64}$' "$MANIFEST" || fail "manifest lacks a full HMAC signature"
 grep -q '^quiesced=1$' "$MANIFEST" || fail "manifest does not record quiescence"
 grep -q '^migration_version=unknown$' "$MANIFEST" || fail "manifest migration version not recorded honestly"
 [ "$(grep -c '^artifact=' "$MANIFEST")" -eq 3 ] || fail "manifest should list 3 artifacts"
 [ "$(mode "$MANIFEST")" = 600 ] || fail "manifest mode $(mode "$MANIFEST"), want 600"
 
 restore() { (cd "$SRC" && bash scripts/restore.sh --manifest "$MANIFEST" "$@"); }
+# Manually built sets below are honestly signed, so the check under test
+# (corrupt dump, missing key material, hostile archive members) is what
+# refuses them, not the HMAC gate in front of it.
+sign_manifest() {
+  python3 "$ROOT/scripts/backup-manifest-hmac.py" sign --manifest "$1" --env-file "$SRC/.env"
+  chmod 600 "$1"
+}
 
 # 1. Verify-only passes and changes nothing.
 restore --verify-only --target-dir "$TMP/t1" >"$TMP/v.log" 2>&1 \
@@ -98,6 +111,124 @@ fi
 grep -qi 'mismatch\|size' "$TMP/t4.log" || fail "tamper not identified: $(cat "$TMP/t4.log")"
 [ ! -e "$TMP/t4/keys" ] || fail "tampered set partially restored"
 
+# 4b. Manifest tampering: recomputing an artifact hash/size after replacing
+#     the artifact, editing metadata, editing the signature, removing the
+#     signature, or downgrading to unsigned format=1 all fail HMAC
+#     verification before anything is restored. This is the attack plain
+#     SHA-256 manifest hashes could not stop.
+cp -R "$SRC/backups" "$TMP/recomputed"
+chmod 700 "$TMP/recomputed"
+db=$(echo "$TMP"/recomputed/artex-db-*.sql.gz)
+printf 'x' >> "$db"
+python3 - "$TMP"/recomputed/artex-manifest-*.txt "$db" <<'PY'
+import hashlib, os, sys
+manifest, artifact = sys.argv[1], sys.argv[2]
+data = open(artifact, "rb").read()
+lines = open(manifest).read().splitlines()
+lines = [
+    f"artifact={os.path.basename(artifact)} sha256={hashlib.sha256(data).hexdigest()} size={len(data)}"
+    if line.startswith(f"artifact={os.path.basename(artifact)} ") else line
+    for line in lines
+]
+open(manifest, "w").write("\n".join(lines) + "\n")
+PY
+chmod 600 "$TMP"/recomputed/artex-manifest-*.txt
+if (cd "$SRC" && bash scripts/restore.sh --manifest "$TMP"/recomputed/artex-manifest-*.txt \
+      --target-dir "$TMP/t4b" >"$TMP/t4b.log" 2>&1); then
+  fail "artifact+manifest replacement with recomputed hashes restored"
+fi
+grep -q 'HMAC-SHA256 mismatch' "$TMP/t4b.log" || fail "recomputed manifest not identified by HMAC: $(cat "$TMP/t4b.log")"
+[ ! -e "$TMP/t4b/keys" ] || fail "recomputed set partially restored"
+
+for variant in metadata signature unsigned downgrade; do
+  cp -R "$SRC/backups" "$TMP/hmac-$variant"
+  chmod 700 "$TMP/hmac-$variant"
+  m=$(echo "$TMP/hmac-$variant"/artex-manifest-*.txt)
+  case "$variant" in
+    metadata) sed -i 's/^quiesced=1$/quiesced=0/' "$m" ;;
+    signature)
+      python3 - "$m" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+head, sep, tail = text.rpartition("hmac_sha256=")
+sig = tail.strip()
+replacement = ("0" if sig[0] != "0" else "1") + sig[1:]
+open(path, "w").write(head + sep + replacement + "\n")
+PY
+      ;;
+    unsigned) sed -i '/^hmac_sha256=/d' "$m" ;;
+    downgrade)
+      sed -i 's/^format=2$/format=1/; /^hmac_alg=/d; /^hmac_sha256=/d' "$m" ;;
+  esac
+  chmod 600 "$m"
+  if (cd "$SRC" && bash scripts/restore.sh --manifest "$m" \
+        --target-dir "$TMP/thmac-$variant" >"$TMP/hmac-$variant.log" 2>&1); then
+    fail "manifest tamper variant restored: $variant"
+  fi
+  grep -qi 'hmac\|unsigned' "$TMP/hmac-$variant.log" \
+    || fail "manifest tamper $variant not identified: $(cat "$TMP/hmac-$variant.log")"
+  [ ! -e "$TMP/thmac-$variant/keys" ] || fail "manifest tamper $variant partially restored"
+done
+# The legacy escape hatch is explicit, format=1-only, and loudly warned;
+# it never rescues a format=2 manifest with its signature stripped.
+m=$(echo "$TMP/hmac-downgrade"/artex-manifest-*.txt)
+(cd "$SRC" && bash scripts/restore.sh --manifest "$m" --verify-only \
+    --allow-unsigned-legacy-manifest --target-dir "$TMP/thmac-legacy" \
+    >"$TMP/hmac-legacy.log" 2>&1) \
+  || fail "explicit unsigned-legacy override failed: $(cat "$TMP/hmac-legacy.log")"
+grep -q 'unsigned legacy' "$TMP/hmac-legacy.log" || fail "legacy override gave no warning"
+m=$(echo "$TMP/hmac-unsigned"/artex-manifest-*.txt)
+if (cd "$SRC" && bash scripts/restore.sh --manifest "$m" --verify-only \
+      --allow-unsigned-legacy-manifest --target-dir "$TMP/thmac-unsigned-override" \
+      >"$TMP/hmac-unsigned-override.log" 2>&1); then
+  fail "legacy override rescued a stripped format=2 manifest"
+fi
+
+# 4c. Wrong or missing dedicated HMAC key: refused, nothing restored. The
+#     key may instead come from .env or a separate 0600 key file; loose
+#     key material is refused and the value never reaches the output.
+if (cd "$SRC" && ARTEX_BACKUP_HMAC_KEY=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff \
+      bash scripts/restore.sh --manifest "$MANIFEST" --verify-only \
+      --target-dir "$TMP/t4c-wrong" >"$TMP/t4c-wrong.log" 2>&1); then
+  fail "restore with the wrong HMAC key reported success"
+fi
+grep -q 'HMAC-SHA256 mismatch' "$TMP/t4c-wrong.log" || fail "wrong HMAC key not identified"
+if (cd "$SRC" && env -u ARTEX_BACKUP_HMAC_KEY bash scripts/restore.sh \
+      --manifest "$MANIFEST" --verify-only --target-dir "$TMP/t4c-missing" \
+      >"$TMP/t4c-missing.log" 2>&1); then
+  fail "restore without an HMAC key reported success"
+fi
+grep -q 'ARTEX_BACKUP_HMAC_KEY' "$TMP/t4c-missing.log" || fail "missing HMAC key not identified"
+printf 'ARTEX_BACKUP_HMAC_KEY=%s\n' "$ARTEX_BACKUP_HMAC_KEY" > "$SRC/.env"
+chmod 600 "$SRC/.env"
+(cd "$SRC" && env -u ARTEX_BACKUP_HMAC_KEY bash scripts/restore.sh \
+    --manifest "$MANIFEST" --verify-only --target-dir "$TMP/t4c-env" \
+    >"$TMP/t4c-env.log" 2>&1) \
+  || fail "HMAC key in .env not accepted: $(cat "$TMP/t4c-env.log")"
+grep -q "$ARTEX_BACKUP_HMAC_KEY" "$TMP/t4c-env.log" && fail "HMAC key value leaked into restore output"
+chmod 644 "$SRC/.env"
+if (cd "$SRC" && env -u ARTEX_BACKUP_HMAC_KEY bash scripts/restore.sh \
+      --manifest "$MANIFEST" --verify-only --target-dir "$TMP/t4c-loose-env" \
+      >"$TMP/t4c-loose-env.log" 2>&1); then
+  fail "restore accepted an HMAC key from a group/world-readable .env"
+fi
+grep -q 'group/world-accessible' "$TMP/t4c-loose-env.log" || fail "loose .env HMAC key not identified"
+rm -f "$SRC/.env"
+printf '%s\n' "$ARTEX_BACKUP_HMAC_KEY" > "$TMP/backup-hmac.key"
+chmod 600 "$TMP/backup-hmac.key"
+(cd "$SRC" && env -u ARTEX_BACKUP_HMAC_KEY bash scripts/restore.sh \
+    --manifest "$MANIFEST" --verify-only --hmac-key-file "$TMP/backup-hmac.key" \
+    --target-dir "$TMP/t4c-key-file" >"$TMP/t4c-key-file.log" 2>&1) \
+  || fail "HMAC key file not accepted: $(cat "$TMP/t4c-key-file.log")"
+chmod 644 "$TMP/backup-hmac.key"
+if (cd "$SRC" && env -u ARTEX_BACKUP_HMAC_KEY bash scripts/restore.sh \
+      --manifest "$MANIFEST" --verify-only --hmac-key-file "$TMP/backup-hmac.key" \
+      --target-dir "$TMP/t4c-loose-key-file" >"$TMP/t4c-loose-key-file.log" 2>&1); then
+  fail "restore accepted a group/world-readable HMAC key file"
+fi
+grep -q 'group/world-accessible' "$TMP/t4c-loose-key-file.log" || fail "loose HMAC key file not identified"
+
 # 5. Missing artifact listed in the manifest: incomplete set refused.
 cp -R "$SRC/backups" "$TMP/missing"
 chmod 700 "$TMP/missing"
@@ -126,13 +257,13 @@ printf 'not a dump at all\n' | gzip > "$TMP/corrupt/artex-db-20200101T000000Z.sq
 cp "$SRC"/backups/artex-keys-*.tar.gz "$TMP/corrupt/"
 chmod 600 "$TMP/corrupt"/*
 {
-  echo "format=1"; echo "created_at=20200101T000000Z"; echo "quiesced=0"
-  echo "with_data=0"; echo "migration_version=unknown"
+  echo "format=2"; echo "created_at=20200101T000000Z"; echo "quiesced=0"
+  echo "with_data=0"; echo "migration_version=unknown"; echo "hmac_alg=hmac-sha256"
   for f in "$TMP/corrupt"/artex-db-* "$TMP/corrupt"/artex-keys-*; do
     echo "artifact=$(basename "$f") sha256=$(sha256sum "$f" | cut -d' ' -f1) size=$(wc -c < "$f" | tr -d ' ')"
   done
 } > "$TMP/corrupt/artex-manifest-20200101T000000Z.txt"
-chmod 600 "$TMP/corrupt/artex-manifest-20200101T000000Z.txt"
+sign_manifest "$TMP/corrupt/artex-manifest-20200101T000000Z.txt"
 if (cd "$SRC" && bash scripts/restore.sh \
       --manifest "$TMP/corrupt/artex-manifest-20200101T000000Z.txt" \
       --target-dir "$TMP/t7" >"$TMP/t7.log" 2>&1); then
@@ -147,13 +278,13 @@ chmod 700 "$TMP/nokey"
 cp "$SRC"/backups/artex-db-*.sql.gz "$TMP/nokey/"
 chmod 600 "$TMP/nokey"/*
 {
-  echo "format=1"; echo "created_at=20200101T000000Z"; echo "quiesced=0"
-  echo "with_data=0"; echo "migration_version=unknown"
+  echo "format=2"; echo "created_at=20200101T000000Z"; echo "quiesced=0"
+  echo "with_data=0"; echo "migration_version=unknown"; echo "hmac_alg=hmac-sha256"
   for f in "$TMP/nokey"/artex-db-*; do
     echo "artifact=$(basename "$f") sha256=$(sha256sum "$f" | cut -d' ' -f1) size=$(wc -c < "$f" | tr -d ' ')"
   done
 } > "$TMP/nokey/artex-manifest-20200101T000000Z.txt"
-chmod 600 "$TMP/nokey/artex-manifest-20200101T000000Z.txt"
+sign_manifest "$TMP/nokey/artex-manifest-20200101T000000Z.txt"
 if (cd "$SRC" && env -u ARTEX_SECRET_KEY bash scripts/restore.sh \
       --manifest "$TMP/nokey/artex-manifest-20200101T000000Z.txt" \
       --target-dir "$TMP/t8" >"$TMP/t8.log" 2>&1); then
@@ -169,7 +300,7 @@ grep -q 'encrypted secrets' "$TMP/t8.log" || fail "missing key material not iden
 #    parameters must still fail under ON_ERROR_STOP, never be masked.
 SRC2="$TMP/src2"
 mkdir -p "$SRC2/scripts" "$SRC2/keys"
-cp "$ROOT/scripts/backup.sh" "$ROOT/scripts/restore.sh" "$ROOT/scripts/filter-dump-stream.awk" "$SRC2/scripts/"
+cp "$ROOT/scripts/backup.sh" "$ROOT/scripts/restore.sh" "$ROOT/scripts/backup-manifest-hmac.py" "$ROOT/scripts/filter-dump-stream.awk" "$SRC2/scripts/"
 printf 'secret-canary\n' > "$SRC2/keys/secret.key"
 printf 'jwt-canary\n' > "$SRC2/keys/jwt.key"
 chmod 600 "$SRC2/keys/secret.key" "$SRC2/keys/jwt.key"
@@ -223,7 +354,7 @@ grep -q '^SET transaction_timeout' < <(gzip -dc "$DB2") \
 
 # 10. Archive member types/links (F1): keys/ must be regular files only;
 #     data/ links must provably stay inside data/. Manifests honestly hash
-#     the hostile archives, so only member validation can refuse them.
+#     and sign the hostile archives, so only member validation can refuse them.
 make_hostile_set() { # $1=dir $2=python tarfile body building keys/data members
   mkdir -p "$1"; chmod 700 "$1"
   cp "$SRC"/backups/artex-db-*.sql.gz "$1/"
@@ -238,14 +369,14 @@ $2
 PYEOF
   chmod 600 "$1"/*
   {
-    echo "format=1"; echo "created_at=20200101T000000Z"; echo "quiesced=0"
-    echo "with_data=1"; echo "migration_version=unknown"
+    echo "format=2"; echo "created_at=20200101T000000Z"; echo "quiesced=0"
+    echo "with_data=1"; echo "migration_version=unknown"; echo "hmac_alg=hmac-sha256"
     for f in "$1"/artex-db-* "$1"/artex-keys-* "$1"/artex-data-*; do
       [ -f "$f" ] || continue
       echo "artifact=$(basename "$f") sha256=$(sha256sum "$f" | cut -d' ' -f1) size=$(wc -c < "$f" | tr -d ' ')"
     done
   } > "$1/artex-manifest-20200101T000000Z.txt"
-  chmod 600 "$1/artex-manifest-20200101T000000Z.txt"
+  sign_manifest "$1/artex-manifest-20200101T000000Z.txt"
 }
 hostile_refused() { # $1=dir $2=expected message fragment $3=label
   if (cd "$SRC" && bash scripts/restore.sh \

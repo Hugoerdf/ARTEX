@@ -9,9 +9,16 @@
 #                     looked up next to it by basename
 #   --target-dir DIR  install root to restore keys/ and data/ into
 #                     (default: repo root)
-#   --verify-only     verify the set (checksums, integrity, completeness,
-#                     permissions, archive member types/links) and change
-#                     nothing
+#   --verify-only     verify the set (manifest HMAC, checksums, integrity,
+#                     completeness, permissions, archive member types/links)
+#                     and change nothing
+#   --hmac-key-file FILE
+#                     file holding the dedicated backup-manifest HMAC key
+#                     (mode 0600). Overrides ARTEX_BACKUP_HMAC_KEY[_FILE].
+#   --allow-unsigned-legacy-manifest
+#                     accept a pre-HMAC format=1 manifest. Explicit migration
+#                     escape hatch only: unsigned hashes detect corruption,
+#                     not tampering. Format=2 always requires a valid HMAC.
 #   --restore-db      also load the dump into the postgres compose service.
 #                     The target database must be empty (no user objects in
 #                     any schema); there is deliberately no --force-db:
@@ -30,12 +37,17 @@
 #                     replaced tree is moved aside to <name>.pre-restore-<ts>,
 #                     never deleted.
 #
-# Fail-closed rules, all checked before any change: every artifact listed in
-# the manifest must exist with a matching SHA-256 and size; artifacts must
-# not be group/world-readable; the dump must be intact gzip carrying a
-# pg_dump header; archives must list cleanly, contain only keys/ or data/
-# paths (no absolute paths, no ..), and pass member-type validation: keys/
-# holds regular files and directories only (no symlinks, hard links or
+# Fail-closed rules, all checked before any change: the format=2 manifest
+# must carry a valid HMAC-SHA256 under the dedicated backup key from
+# ARTEX_BACKUP_HMAC_KEY, ARTEX_BACKUP_HMAC_KEY_FILE, or the same assignments
+# in .env (stored separately from the backup set; never the archived
+# keys/secret.key), verified before any manifest line is trusted. Every
+# artifact listed in the manifest must exist with a matching SHA-256 and
+# size; artifacts must not be group/world-readable; the dump must be intact
+# gzip carrying a pg_dump header; archives must list cleanly, contain only
+# keys/ or data/ paths (no absolute paths, no ..), and pass member-type
+# validation: keys/ holds regular files and directories only (no symlinks,
+# hard links or
 # special files), data/ links must provably resolve inside data/. Extraction
 # never preserves archive owners or privileged permissions. A dump holding
 # encrypted secrets (enc:v1:) requires the keys artifact or
@@ -45,7 +57,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 
-usage() { sed -n '2,44p' "$0" | sed -E 's/^# ?//'; }
+usage() { sed -n '2,55p' "$0" | sed -E 's/^# ?//'; }
 fail() { echo "restore refused: $*" >&2; exit 1; }
 mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 sha256_of() {
@@ -79,11 +91,14 @@ normalize_rel() {
 }
 
 MANIFEST="" TARGET_DIR="$ROOT" VERIFY_ONLY=0 RESTORE_DB=0 FORCE=0
+HMAC_KEY_FILE="" ALLOW_UNSIGNED_LEGACY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --manifest) MANIFEST="${2:?}"; shift 2 ;;
     --target-dir) TARGET_DIR="${2:?}"; shift 2 ;;
     --verify-only) VERIFY_ONLY=1; shift ;;
+    --hmac-key-file) HMAC_KEY_FILE="${2:?}"; shift 2 ;;
+    --allow-unsigned-legacy-manifest) ALLOW_UNSIGNED_LEGACY=1; shift ;;
     --restore-db) RESTORE_DB=1; shift ;;
     --force) FORCE=1; shift ;;
     --force-db) fail "--force-db was removed: it never truly replaced a database. Restore into a new empty database (previous database preserved) and point ARTEX at it" ;;
@@ -97,23 +112,51 @@ case "$MANIFEST" in /*) ;; *) MANIFEST="$ROOT/$MANIFEST" ;; esac
 SET_DIR=$(dirname "$MANIFEST")
 case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$ROOT/$TARGET_DIR" ;; esac
 
+# --- Verify the manifest signature before trusting any of its lines --------
+HMAC_HELPER="$ROOT/scripts/backup-manifest-hmac.py"
+[ -f "$HMAC_HELPER" ] || fail "backup manifest HMAC helper missing: $HMAC_HELPER (restore.sh needs the full scripts/ directory); nothing was changed"
+command -v python3 >/dev/null 2>&1 || fail "python3 is required to verify the backup manifest HMAC; nothing was changed"
+HMAC_ARGS=(--env-file "$ROOT/.env")
+[ -n "$HMAC_KEY_FILE" ] && HMAC_ARGS+=(--key-file "$HMAC_KEY_FILE")
+[ "$ALLOW_UNSIGNED_LEGACY" -eq 1 ] && HMAC_ARGS+=(--allow-unsigned-legacy)
+if ! python3 "$HMAC_HELPER" verify --manifest "$MANIFEST" "${HMAC_ARGS[@]}"; then
+  fail "manifest HMAC verification failed; nothing was changed"
+fi
+
 # --- Parse and verify the manifest -------------------------------------------
 FORMAT="" CREATED="" QUIESCED="" WITH_DATA="" MIGRATION=""
+HMAC_ALG="" HMAC_SHA256=""
 DB_FILE="" KEYS_FILE="" DATA_FILE=""
 while IFS= read -r line; do
   case "$line" in
-    format=*) FORMAT="${line#format=}" ;;
-    created_at=*) CREATED="${line#created_at=}" ;;
-    quiesced=*) QUIESCED="${line#quiesced=}" ;;
-    with_data=*) WITH_DATA="${line#with_data=}" ;;
-    migration_version=*) MIGRATION="${line#migration_version=}" ;;
+    format=*)
+      [ -z "$FORMAT" ] || fail "duplicate format line in manifest"
+      FORMAT="${line#format=}" ;;
+    created_at=*)
+      [ -z "$CREATED" ] || fail "duplicate created_at line in manifest"
+      CREATED="${line#created_at=}" ;;
+    quiesced=*)
+      [ -z "$QUIESCED" ] || fail "duplicate quiesced line in manifest"
+      QUIESCED="${line#quiesced=}" ;;
+    with_data=*)
+      [ -z "$WITH_DATA" ] || fail "duplicate with_data line in manifest"
+      WITH_DATA="${line#with_data=}" ;;
+    migration_version=*)
+      [ -z "$MIGRATION" ] || fail "duplicate migration_version line in manifest"
+      MIGRATION="${line#migration_version=}" ;;
+    hmac_alg=*)
+      [ -z "$HMAC_ALG" ] || fail "duplicate hmac_alg line in manifest"
+      HMAC_ALG="${line#hmac_alg=}" ;;
+    hmac_sha256=*)
+      [ -z "$HMAC_SHA256" ] || fail "duplicate hmac_sha256 line in manifest"
+      HMAC_SHA256="${line#hmac_sha256=}" ;;
     artifact=*)
       rest="${line#artifact=}"
       name="${rest%% *}"
       want_sha=$(printf '%s' "$rest" | sed -n 's/.*sha256=\([0-9a-f]*\).*/\1/p')
       want_size=$(printf '%s' "$rest" | sed -n 's/.*size=\([0-9]*\).*/\1/p')
       case "$name" in */*|..*|'') fail "unsafe artifact name in manifest: $name" ;; esac
-      [ -n "$want_sha" ] && [ -n "$want_size" ] || fail "manifest line lacks sha256/size: $line"
+      [ "${#want_sha}" -eq 64 ] && [ -n "$want_size" ] || fail "manifest line lacks a full sha256/size: $line"
       path="$SET_DIR/$name"
       [ -f "$path" ] || fail "artifact listed in manifest is missing: $name"
       m=$(mode "$path")
@@ -125,9 +168,15 @@ while IFS= read -r line; do
       got_sha=$(sha256_of "$path")
       [ "$got_sha" = "$want_sha" ] || fail "$name SHA-256 mismatch (tampered or corrupted backup)"
       case "$name" in
-        artex-db-*.sql.gz) DB_FILE="$path" ;;
-        artex-keys-*.tar.gz) KEYS_FILE="$path" ;;
-        artex-data-*.tar.gz) DATA_FILE="$path" ;;
+        artex-db-*.sql.gz)
+          [ -z "$DB_FILE" ] || fail "duplicate database artifact in manifest"
+          DB_FILE="$path" ;;
+        artex-keys-*.tar.gz)
+          [ -z "$KEYS_FILE" ] || fail "duplicate keys artifact in manifest"
+          KEYS_FILE="$path" ;;
+        artex-data-*.tar.gz)
+          [ -z "$DATA_FILE" ] || fail "duplicate data artifact in manifest"
+          DATA_FILE="$path" ;;
         *) fail "unknown artifact in manifest: $name" ;;
       esac
       ;;
@@ -136,7 +185,15 @@ while IFS= read -r line; do
   esac
 done < "$MANIFEST"
 
-[ "$FORMAT" = 1 ] || fail "unsupported manifest format: ${FORMAT:-missing}"
+if [ "$FORMAT" = 2 ]; then
+  [ "$HMAC_ALG" = "hmac-sha256" ] && [ "${#HMAC_SHA256}" -eq 64 ] \
+    || fail "format=2 manifest lacks a complete HMAC signature"
+elif [ "$FORMAT" = 1 ] && [ "$ALLOW_UNSIGNED_LEGACY" -eq 1 ] \
+    && [ -z "$HMAC_ALG" ] && [ -z "$HMAC_SHA256" ]; then
+  : # Explicitly allowed unsigned legacy manifest; helper already warned.
+else
+  fail "unsupported or unsigned manifest format: ${FORMAT:-missing}"
+fi
 [ -n "$DB_FILE" ] || fail "manifest lists no database dump"
 if [ "$WITH_DATA" = 1 ] && [ -z "$DATA_FILE" ]; then
   fail "manifest says data was backed up but lists no data artifact; refusing an incomplete restore"
@@ -214,7 +271,8 @@ if grep -q 'enc:v1:' < <(gzip -dc "$DB_FILE"); then
   fi
 fi
 
-echo "backup set verified: created=$CREATED quiesced=${QUIESCED:-?} migration_version=${MIGRATION:-unknown}"
+if [ "$FORMAT" = 2 ]; then HMAC_STATE="hmac-sha256 verified"; else HMAC_STATE="unsigned legacy manifest explicitly allowed"; fi
+echo "backup set verified: created=$CREATED quiesced=${QUIESCED:-?} migration_version=${MIGRATION:-unknown} $HMAC_STATE"
 echo "  db:   $(basename "$DB_FILE")"
 [ -n "$KEYS_FILE" ] && echo "  keys: $(basename "$KEYS_FILE")"
 [ -n "$DATA_FILE" ] && echo "  data: $(basename "$DATA_FILE")"

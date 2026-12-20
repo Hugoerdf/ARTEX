@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # backup.sh must archive keys/ with every dump (a dump without secret.key
-# cannot restore encrypted secrets), keep artifacts mode 0600, and fail when
-# the dump holds encrypted secrets but no key is available. A fake docker in
-# PATH serves pg_dump output; each case runs in a temp copy of the layout.
+# cannot restore encrypted secrets), keep artifacts mode 0600, sign the
+# format=2 manifest with the dedicated backup HMAC key, and fail when the
+# dump holds encrypted secrets but no key is available or when no valid
+# HMAC key is configured. A fake docker in PATH serves pg_dump output;
+# each case runs in a temp copy of the layout.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -25,10 +27,13 @@ export PATH="$TMP/bin:$PATH"
 setup_case() { # $1=name $2=dump-content; leaves $CASE at the fake repo root
   CASE="$TMP/$1"
   mkdir -p "$CASE/scripts"
-  cp "$ROOT/scripts/backup.sh" "$CASE/scripts/backup.sh"
+  cp "$ROOT/scripts/backup.sh" "$ROOT/scripts/backup-manifest-hmac.py" "$CASE/scripts/"
   printf '%s\n' "$2" > "$CASE/dump.sql"
   export FAKE_DUMP="$CASE/dump.sql"
-  unset ARTEX_SECRET_KEY
+  unset ARTEX_SECRET_KEY ARTEX_BACKUP_HMAC_KEY_FILE
+  # Deterministic test-only dedicated key (32 bytes, hex). It is separate
+  # from keys/secret.key and must never be written into the backup set.
+  export ARTEX_BACKUP_HMAC_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
 }
 
 # 1. Encrypted dump with keys/: keys archived in db-only and --with-data
@@ -51,6 +56,14 @@ for f in "$db" "$keys" "$data"; do
   [ "$(mode "$f")" = 600 ] || fail "$f mode $(mode "$f"), want 600"
 done
 [ "$(mode "$CASE/backups")" = 700 ] || fail "backups dir mode $(mode "$CASE/backups"), want 700"
+manifest=$(echo "$CASE"/backups/artex-manifest-*.txt)
+[ -f "$manifest" ] || fail "signed manifest missing"
+grep -qx 'format=2' "$manifest" || fail "manifest is not format=2"
+grep -qx 'hmac_alg=hmac-sha256' "$manifest" || fail "manifest lacks hmac_alg"
+grep -Eq '^hmac_sha256=[0-9a-f]{64}$' "$manifest" || fail "manifest lacks a full HMAC-SHA256 signature"
+[ "$(mode "$manifest")" = 600 ] || fail "manifest mode $(mode "$manifest"), want 600"
+grep -rq "$ARTEX_BACKUP_HMAC_KEY" "$CASE/backups" "$CASE/out.log" \
+  && fail "backup HMAC key value written into backup or log"
 
 # 2. Encrypted dump, no key anywhere: clear failure, no success message.
 setup_case no-key "INSERT INTO settings VALUES ('enc:v1:canary');"
@@ -73,7 +86,44 @@ setup_case env-key "INSERT INTO settings VALUES ('enc:v1:canary');"
 grep -q 'ARTEX_SECRET_KEY' "$CASE/out.log" || fail "env-key backup gave no warning"
 grep -rq 'env-canary' "$CASE/backups" && fail "ARTEX_SECRET_KEY value written into backup"
 
-# 5. Keys archives rotate with --keep like dumps.
+# 5. No dedicated HMAC key: fail before producing a manifest that looks
+#    complete. An invalid key fails the same way; neither falls back to the
+#    archived keys/secret.key.
+setup_case no-hmac-key "CREATE TABLE t (id int);"
+mkdir -p "$CASE/keys"
+printf 'secret-canary\n' > "$CASE/keys/secret.key"
+if (cd "$CASE" && env -u ARTEX_BACKUP_HMAC_KEY bash scripts/backup.sh >out.log 2>&1); then
+  fail "backup without a dedicated HMAC key reported success"
+fi
+grep -q 'ARTEX_BACKUP_HMAC_KEY' "$CASE/out.log" || fail "missing-HMAC failure does not name the key: $(cat "$CASE/out.log")"
+[ ! -e "$CASE/backups" ] || fail "missing-HMAC backup created output before failing"
+setup_case bad-hmac-key "CREATE TABLE t (id int);"
+if (cd "$CASE" && ARTEX_BACKUP_HMAC_KEY=too-short bash scripts/backup.sh >out.log 2>&1); then
+  fail "backup with an invalid HMAC key reported success"
+fi
+grep -q '32-byte' "$CASE/out.log" || fail "invalid-HMAC failure does not explain the key format"
+[ ! -e "$CASE/backups" ] || fail "invalid-HMAC backup created output before failing"
+
+# 6. The dedicated key may live in a separate 0600 key file instead of the
+#    environment/.env; a group/world-readable key file is refused.
+setup_case hmac-key-file "CREATE TABLE t (id int);"
+printf '%s\n' "$ARTEX_BACKUP_HMAC_KEY" > "$CASE/backup-hmac.key"
+chmod 600 "$CASE/backup-hmac.key"
+(cd "$CASE" && env -u ARTEX_BACKUP_HMAC_KEY bash scripts/backup.sh \
+    --hmac-key-file "$CASE/backup-hmac.key" >out.log 2>&1) \
+  || fail "key-file backup failed: $(cat "$CASE/out.log")"
+grep -Eq '^hmac_sha256=[0-9a-f]{64}$' "$CASE"/backups/artex-manifest-*.txt \
+  || fail "key-file backup manifest is not signed"
+setup_case loose-hmac-key-file "CREATE TABLE t (id int);"
+printf '%s\n' "$ARTEX_BACKUP_HMAC_KEY" > "$CASE/backup-hmac.key"
+chmod 644 "$CASE/backup-hmac.key"
+if (cd "$CASE" && env -u ARTEX_BACKUP_HMAC_KEY bash scripts/backup.sh \
+      --hmac-key-file "$CASE/backup-hmac.key" >out.log 2>&1); then
+  fail "backup accepted a group/world-readable HMAC key file"
+fi
+grep -q 'group/world-accessible' "$CASE/out.log" || fail "loose key file not identified"
+
+# 7. Keys archives rotate with --keep like dumps.
 setup_case rotate "CREATE TABLE t (id int);"
 mkdir -p "$CASE/keys" "$CASE/backups"
 printf 'secret-canary\n' > "$CASE/keys/secret.key"

@@ -49,6 +49,15 @@ else
   bad "env file $ENV_FILE missing (cp .env.example .env and fill secrets)"
 fi
 
+# Backups are HMAC-signed and restore fails closed without the dedicated
+# key, so a missing/invalid key is an operations failure, not a warning.
+# The helper never prints the key value.
+if command -v python3 >/dev/null && python3 scripts/backup-manifest-hmac.py check-key --env-file "$ENV_FILE" >/dev/null 2>&1; then
+  ok "backup manifest HMAC key configured"
+else
+  bad "backup manifest HMAC key missing or invalid (set ARTEX_BACKUP_HMAC_KEY or ARTEX_BACKUP_HMAC_KEY_FILE; store it separately from backup sets)"
+fi
+
 for d in keys data; do
   if [ -d "$d" ]; then
     p=$(perm "$d")
