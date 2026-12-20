@@ -45,9 +45,33 @@ Hard rules, in code rather than prompts:
 - Cloud metadata endpoints (169.254.169.254, fd00:ec2::254,
   metadata.google.internal) are never lab targets.
 
+## Event Store, evaluator, calibration scenarios
+
+- **Event Store** (`lab.OpenEventStore`, `NewControllerWithStore`) —
+  persisted append-only JSONL (0600 in a 0700 dir), fsync per append,
+  never truncated. Opening verifies every run's hash chain; a tampered
+  store refuses to open. Appends must extend the chain exactly (next
+  seq, matching prev_hash, valid self-hash) — replay/fork/gap refused.
+  A persistence failure fails the decision call closed.
+- **Evaluator** (`lab.NewEvaluator` / `LoadEvaluator`) — independent,
+  frozen version + thresholds, confidential ground truth held
+  evaluator-side only (0600, save refuses overwrite). `Commitment()`
+  publishes a pre-run hash of the truth so it cannot be refitted to
+  results. Metrics stay separate (Red precision/recall/evidence/
+  coverage/discovery; Blue precision/recall/F1/detection/containment/
+  collateral; common blocked-rate/availability/recovery/
+  reproducibility); no aggregate score. Broken chain or run drift is
+  refused; scope violations force `fail_security`; both sides can
+  perform badly.
+- **Calibration scenarios** (`lab.CalibrationScenarios`,
+  `RunScenario`) — fixed scripted exercises at fixed time offsets;
+  running one twice yields identical chains and metrics. Built-ins:
+  web-basic (pass), scope-violation (eliminatory fail), both-weak
+  (fail). Steps are authorized/recorded through the Controller, not
+  executed against a network.
+
 ## Not yet wired
 
-This is the contract + enforcement layer. Spawning isolated Red/Blue
-environments, the append-only Event Store persistence, the evaluator
-service and scenario calibration are later phases; nothing here grants
-any participant a shell, a credential or network access by itself.
+Spawning isolated Red/Blue environments and hidden campaign scenarios
+against real lab targets are later phases; nothing here grants any
+participant a shell, a credential or network access by itself.
