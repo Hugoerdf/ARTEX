@@ -70,8 +70,52 @@ Hard rules, in code rather than prompts:
   (fail). Steps are authorized/recorded through the Controller, not
   executed against a network.
 
+## Isolated agents and scripted confrontation
+
+- **Identities and environments** (`lab.ProvisionAgentEnv`,
+  `lab.ValidateSeparateEnvironments`, `lab.DestroyAgentEnv`) — each
+  agent has its own identity (actor + id + operator-issued token; only
+  the token hash is stored) and its own private environment directory
+  (0700, identity file 0600, `evidence/` + `workspace/`). Environments
+  cannot be re-provisioned for another identity, shared, nested, or
+  opened with the wrong token or the other side's identity. Evidence
+  is namespaced per agent (`red:<id>/evidence/<name>`,
+  `blue:<id>/evidence/<name>`); findings/detections citing the other
+  side's evidence, or references that do not exist in the agent's own
+  environment, are refused.
+- **Red agent** (`lab.NewRedAgent`) — the actor is fixed at
+  construction, never caller-supplied. Surface: scope-bound actions
+  through the Controller and evidence-backed findings. No telemetry,
+  detection or mitigation methods exist on Red.
+- **Blue agent** (`lab.NewBlueAgent`) — surface: telemetry read (a
+  redacted Controller-event view: actor/capability/host/port, never
+  finding titles or evidence), detection writing with Blue's own
+  evidence, and mitigation *proposals* (`block_host`, `rate_limit`,
+  `isolate_service`, `revoke_lab_credentials`) authorized through the
+  Controller and stored with status `proposed`. Blue has no method
+  that applies a mitigation and no offensive capability.
+- **Separate validation** (`lab.ValidateRedIsolated`,
+  `lab.ValidateBlueIsolated`) — each agent is validated alone against
+  a throwaway Controller (same scope/capabilities, separate budget and
+  event log, so validation neither consumes the real run's budget nor
+  pollutes its chain): identity binding, its allowed surface, and
+  denial of out-of-scope, cross-capability and foreign-evidence
+  attempts, reported as named checks.
+- **Scripted confrontation** (`lab.RunConfrontation`) — provisions
+  separate environments, validates each agent separately first
+  (aborting before any step if either fails), executes scripted
+  Red/Blue steps at fixed offsets through the agents and Controller,
+  and evaluates with the independent evaluator, whose ground truth the
+  agents never receive. Deterministic: identical chains, metrics and
+  commitment across runs. Both environments are destroyed and verified
+  gone by default (`KeepEnvironments` opts out); the `LabRun` ends
+  `destroyed`. An out-of-scope Red step forces `fail_security` even
+  with otherwise perfect metrics.
+
 ## Not yet wired
 
-Spawning isolated Red/Blue environments and hidden campaign scenarios
-against real lab targets are later phases; nothing here grants any
-participant a shell, a credential or network access by itself.
+This is in-process isolation — identity, environment, capability and
+evidence separation enforced in code. Spawning OS/container/VM
+environments per agent and hidden campaign scenarios against real lab
+targets are later phases; nothing here grants any participant a shell,
+a credential or network access by itself.
