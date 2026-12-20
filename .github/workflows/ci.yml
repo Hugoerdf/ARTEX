@@ -81,6 +81,24 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      # Ubuntu runners restrict unprivileged user namespaces via AppArmor
+      # (kernel.apparmor_restrict_unprivileged_userns=1), which makes
+      # Chromium's production sandbox fail with "No usable sandbox" even
+      # though the same binary sandboxes fine on a normal host. Relax that
+      # one sysctl on this disposable runner so it behaves like a host
+      # that permits userns; the sandbox itself stays ON and the test
+      # below remains REQUIRED — if it still cannot start, the step fails
+      # loudly. This never adds --no-sandbox anywhere.
+      - name: allow unprivileged user namespaces (Chromium sandbox)
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          sysctl kernel.unprivileged_userns_clone || true
+      # (Moved before the first go test: the -race suite itself launches
+      # Chromium with the production sandbox, so userns must already be
+      # allowed there, not only in the dedicated E2E step below.)
       - name: gofmt
         run: |
           files=$(gofmt -l $(git ls-files '*.go'))
@@ -130,21 +148,6 @@ jobs:
         # race detector's own allocations.
         run: go test -race -p 1 $(go list ./... | grep -v '/traffic/hookvm$')
       - run: go test ./traffic/hookvm
-      # Ubuntu runners restrict unprivileged user namespaces via AppArmor
-      # (kernel.apparmor_restrict_unprivileged_userns=1), which makes
-      # Chromium's production sandbox fail with "No usable sandbox" even
-      # though the same binary sandboxes fine on a normal host. Relax that
-      # one sysctl on this disposable runner so it behaves like a host
-      # that permits userns; the sandbox itself stays ON and the test
-      # below remains REQUIRED — if it still cannot start, the step fails
-      # loudly. This never adds --no-sandbox anywhere.
-      - name: allow unprivileged user namespaces (Chromium sandbox)
-        run: |
-          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          sysctl kernel.apparmor_restrict_unprivileged_userns || true
-          sysctl kernel.unprivileged_userns_clone || true
       # Real E2E proofs are mandatory here, never silently skipped:
       # REQUIRED=1 fails the step if Docker/Chromium/sandbox are absent,
       # -v makes PASS markers visible, and the evidence files are grepped.
