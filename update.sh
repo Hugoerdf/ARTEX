@@ -231,11 +231,33 @@ update_docker(){
   # need upgrading along (pulling it wastes bandwidth, and a major version bump
   # risks compatibility). The worker and proxy images are built locally because the
   # runner creates one container of each per task.
+  # Pre-update safety: verified backup is opt-in but strongly recommended;
+  # migrations are forward-only, so the backup is the rollback path.
+  if [ "${ARTEX_UPDATE_BACKUP:-0}" = 1 ]; then
+    info "Taking pre-update backup (ARTEX_UPDATE_BACKUP=1)…"
+    scripts/backup.sh --with-data --quiesce || die "pre-update backup failed; nothing was rebuilt"
+  else
+    warn "no pre-update backup taken; set ARTEX_UPDATE_BACKUP=1 to take one (migrations are forward-only)"
+  fi
   info "Building the panel and the sandbox images from this checkout…"
   "${COMPOSE_CMD[@]}" build artex artex-runner
   "${COMPOSE_CMD[@]}" --profile build-only build artex-worker artex-egress-proxy
   info "Recreating artex and artex-runner (schema migrates automatically on restart)…"
   "${COMPOSE_CMD[@]}" up -d artex artex-runner
+  # Post-update health gate: an update is not complete until /api/health
+  # answers. Failure leaves the stack up for log inspection, not success.
+  if command -v curl >/dev/null 2>&1; then
+    info "Waiting for /api/health…"
+    healthy=0
+    for _ in $(seq 1 30); do
+      if curl -fsS --max-time 3 http://127.0.0.1:8787/api/health >/dev/null 2>&1; then healthy=1; break; fi
+      sleep 2
+    done
+    [ "$healthy" = 1 ] || die "artex did not become healthy after update; inspect: ${COMPOSE_CMD[*]} logs --tail=120 artex (rollback: restore the pre-update backup, docs/OPS.md)"
+    ok "Health check passed"
+  else
+    warn "curl not found; verify http://127.0.0.1:8787/api/health manually"
+  fi
   ok "Update complete → http://localhost:8787"
   info "View logs: ${COMPOSE_CMD[*]} logs -f artex"
   info "Clean up old images (optional): docker image prune -f"

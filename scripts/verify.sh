@@ -191,7 +191,7 @@ if [ "$GO_ONLY" -eq 0 ] && [ "$WEB_ONLY" -eq 0 ]; then
       reset-password.sh scripts/extract-changelog-section.sh \
       scripts/test-extract-changelog-section.sh .github/scripts/bot.sh \
       scripts/test-bot-context.sh scripts/test-docker-sock.sh scripts/test-verify.sh \
-      scripts/test-build-packaging.sh
+      scripts/test-build-packaging.sh scripts/ops-preflight.sh scripts/test-ops-preflight.sh
   else
     printf 'note: shellcheck is not installed; skipping the shellcheck step\n'
   fi
@@ -202,6 +202,7 @@ if [ "$GO_ONLY" -eq 0 ] && [ "$WEB_ONLY" -eq 0 ]; then
   run_step "docker socket tests" bash scripts/test-docker-sock.sh
   run_step "build packaging tests" bash scripts/test-build-packaging.sh
   run_step "verification script tests" bash scripts/test-verify.sh
+  run_step "ops preflight tests" bash scripts/test-ops-preflight.sh
 fi
 
 printf '\n'
