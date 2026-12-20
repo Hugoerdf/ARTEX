@@ -424,6 +424,7 @@ func (b *sharedBrowser) ensure(ctx context.Context, scope, proxy, caCertPath, ho
 	same := b.profileScope == scope && b.proxy == proxy && b.caSPKI == caSPKI && b.guardID == guardID
 	busyOther := running && !same && (b.operatorActiveLocked(now) || (b.lease.holder != "" && b.lease.holder != holder && b.lease.activeLocked(now)))
 	otherLabel := b.lease.label
+	oldScope := b.profileScope
 	b.mu.Unlock()
 	if running && same {
 		return nil
@@ -435,7 +436,7 @@ func (b *sharedBrowser) ensure(ctx context.Context, scope, proxy, caCertPath, ho
 		return errors.New("shared browser is currently held by the human operator")
 	}
 	if running {
-		log.Printf("[browser] profile/proxy changed (%s -> %s); restarting shared browser", b.profileScope, scope)
+		log.Printf("[browser] profile/proxy changed (%s -> %s); restarting shared browser", oldScope, scope)
 		b.stopLocked()
 	}
 	b.mu.Lock()
