@@ -144,9 +144,10 @@ echo "wrote $DB_OUT ($(du -h "$DB_OUT" | cut -f1))"
 
 # Encrypted secrets in the dump are unrestorable without the secret key.
 # ARTEX_SECRET_KEY deployments keep the key outside keys/; warn instead.
-# Subshell without pipefail: grep -q exits on first match and gzip would
-# otherwise fail the pipeline with SIGPIPE on a large dump.
-if (set +o pipefail; gzip -dc "$DB_OUT" | grep -q 'enc:v1:'); then
+# Process substitution, not a pipe: grep -q exits on first match and
+# gzip would otherwise fail a pipefail pipeline with SIGPIPE on a large
+# dump; grep's exit code alone decides here.
+if grep -q 'enc:v1:' < <(gzip -dc "$DB_OUT"); then
   if [ ! -f keys/secret.key ] && [ -z "${ARTEX_SECRET_KEY:-}" ]; then
     echo "backup incomplete: the dump contains encrypted secrets (enc:v1:) but neither keys/secret.key nor ARTEX_SECRET_KEY is available; $DB_OUT alone cannot restore them" >&2
     echo "with docker-compose.desktop.yml, keys live in a named volume: docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp artex:/app/keys ./keys, then re-run" >&2

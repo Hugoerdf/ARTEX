@@ -123,8 +123,12 @@ encrypted-volume requirement above; `0600` is not encryption). `--quiesce`
 stops the `artex` service, but proof that every writer (workers, MCP
 components with independent lifecycles) has stopped is still owed before
 calling a quiesced backup fully consistent. The shell regression tests
-(`scripts/test-backup.sh`, `scripts/test-restore.sh`) are not yet wired
-into CI, and `scripts/restore.sh` is not yet in the CI ShellCheck list.
+(`scripts/test-backup.sh`, `scripts/test-restore.sh`) and ShellCheck over
+`scripts/restore.sh` are prepared for the CI `shell` job; until that
+workflow change lands they run locally only. The dump-stream filter is
+`scripts/filter-dump-stream.awk` (restore.sh requires the full `scripts/`
+directory for `--restore-db`), mirrored in Go with a conformance test
+proving both implementations agree.
 
 Schema migrations are forward-only (`db/migrations/`, rules in `db/db.go`): there are
 no down migrations. An older binary refuses to start against a database that has a

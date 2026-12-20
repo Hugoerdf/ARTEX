@@ -36,7 +36,7 @@ export PATH="$TMP/bin:$PATH"
 # Build one valid set: encrypted dump + keys + data, quiesced capture.
 SRC="$TMP/src"
 mkdir -p "$SRC/scripts" "$SRC/keys" "$SRC/data/sub"
-cp "$ROOT/scripts/backup.sh" "$ROOT/scripts/restore.sh" "$SRC/scripts/"
+cp "$ROOT/scripts/backup.sh" "$ROOT/scripts/restore.sh" "$ROOT/scripts/filter-dump-stream.awk" "$SRC/scripts/"
 printf 'secret-canary\n' > "$SRC/keys/secret.key"
 printf 'jwt-canary\n' > "$SRC/keys/jwt.key"
 chmod 600 "$SRC/keys/secret.key" "$SRC/keys/jwt.key"
@@ -87,7 +87,7 @@ moved=$(echo "$TMP"/t2/keys.pre-restore-*/secret.key)
 grep -qx 'live-key' "$moved" || fail "previous install was not preserved aside"
 
 # 4. Tampered artifact: checksum mismatch, nothing restored.
-cp -r "$SRC/backups" "$TMP/tampered"
+cp -R "$SRC/backups" "$TMP/tampered"
 chmod 700 "$TMP/tampered"
 db=$(echo "$TMP"/tampered/artex-db-*.sql.gz)
 printf 'x' >> "$db"
@@ -99,7 +99,7 @@ grep -qi 'mismatch\|size' "$TMP/t4.log" || fail "tamper not identified: $(cat "$
 [ ! -e "$TMP/t4/keys" ] || fail "tampered set partially restored"
 
 # 5. Missing artifact listed in the manifest: incomplete set refused.
-cp -r "$SRC/backups" "$TMP/missing"
+cp -R "$SRC/backups" "$TMP/missing"
 chmod 700 "$TMP/missing"
 rm "$TMP"/missing/artex-data-*.tar.gz
 if (cd "$SRC" && bash scripts/restore.sh --manifest "$TMP"/missing/artex-manifest-*.txt \
@@ -109,7 +109,7 @@ fi
 grep -q 'missing' "$TMP/t5.log" || fail "missing artifact not identified"
 
 # 6. Loose permissions on an artifact: identified and refused.
-cp -r "$SRC/backups" "$TMP/loose"
+cp -R "$SRC/backups" "$TMP/loose"
 chmod 700 "$TMP/loose"
 chmod 644 "$TMP"/loose/artex-keys-*.tar.gz
 if (cd "$SRC" && bash scripts/restore.sh --manifest "$TMP"/loose/artex-manifest-*.txt \
@@ -169,7 +169,7 @@ grep -q 'encrypted secrets' "$TMP/t8.log" || fail "missing key material not iden
 #    parameters must still fail under ON_ERROR_STOP, never be masked.
 SRC2="$TMP/src2"
 mkdir -p "$SRC2/scripts" "$SRC2/keys"
-cp "$ROOT/scripts/backup.sh" "$ROOT/scripts/restore.sh" "$SRC2/scripts/"
+cp "$ROOT/scripts/backup.sh" "$ROOT/scripts/restore.sh" "$ROOT/scripts/filter-dump-stream.awk" "$SRC2/scripts/"
 printf 'secret-canary\n' > "$SRC2/keys/secret.key"
 printf 'jwt-canary\n' > "$SRC2/keys/jwt.key"
 chmod 600 "$SRC2/keys/secret.key" "$SRC2/keys/jwt.key"
@@ -218,7 +218,7 @@ grep -qx '\\unrestrict not-a-meta-command' "$FAKE_LOAD_CAPTURE" \
   || fail "COPY data row was eaten by the filter"
 [ "$(sha256sum "$DB2" | cut -d' ' -f1)" = "$sha_before" ] \
   || fail "restore modified the dump artifact; manifest checksum would break"
-gzip -dc "$DB2" | grep -q '^SET transaction_timeout' \
+grep -q '^SET transaction_timeout' < <(gzip -dc "$DB2") \
   || fail "artifact lost its original header lines"
 
 # 10. Archive member types/links (F1): keys/ must be regular files only;
@@ -304,6 +304,11 @@ with tarfile.open(out + "/artex-data-20200101T000000Z.tar.gz", "w:gz") as tf:
   || fail "internal data symlink refused: $(cat "$TMP/th-ok.log")"
 [ "$(readlink "$TMP/th-ok/data/link.txt")" = "sub/file.txt" ] \
   || fail "internal data symlink not restored as a link"
+# The hostile-set builder archives directories as mode 0600; restore must
+# apply controlled permissions so the owner can traverse/clean the tree
+# (a non-root owner otherwise cannot even readlink inside data/).
+[ "$(mode "$TMP/th-ok/data")" = 700 ] || fail "data dir mode $(mode "$TMP/th-ok/data"), want 700"
+[ "$(mode "$TMP/th-ok/data/sub")" = 700 ] || fail "data/sub dir mode $(mode "$TMP/th-ok/data/sub"), want 700"
 
 # 11. Non-empty target database (F2/F3): refused at preflight, before any
 #     file modification; --force-db no longer exists.

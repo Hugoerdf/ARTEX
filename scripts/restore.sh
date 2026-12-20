@@ -52,32 +52,14 @@ sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1;
   else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
-# pg_dump newer than the server emits header lines an older server/psql
-# rejects under ON_ERROR_STOP: SET transaction_timeout (PG17+; PG16 answers
-# "unrecognized configuration parameter") and the \restrict/\unrestrict
-# psql meta-commands. Drop exactly those, and only those, from the restore
-# stream -- never from the artifact, so manifest checksums stay valid.
-# SET/\restrict are dropped only in the header (before the first real
-# instruction) and \unrestrict only as a whole line outside COPY data, so
-# identical-looking data rows survive. Everything else, including unknown
-# SET parameters and real errors, reaches psql untouched and still fails.
+# The dump-stream filter (newer-pg_dump header lines an older server
+# rejects) lives in scripts/filter-dump-stream.awk, the single shell-side
+# implementation; the Go round-trip test mirrors it and a conformance
+# test proves the two agree. It is required for --restore-db and checked
+# in preflight, before anything is modified.
+FILTER_AWK="$ROOT/scripts/filter-dump-stream.awk"
 filter_dump_stream() {
-  awk '
-    BEGIN { header = 1; copy = 0 }
-    copy {
-      print
-      if ($0 == "\\.") copy = 0
-      next
-    }
-    header && /^SET[[:space:]]+transaction_timeout[[:space:]]*=/ { next }
-    header && /^\\restrict([[:space:]]|$)/ { next }
-    header && $0 !~ /^[[:space:]]*$/ && $0 !~ /^--/ &&
-      $0 !~ /^SET[[:space:]]/ &&
-      $0 !~ /^SELECT[[:space:]]+pg_catalog\.set_config\(/ { header = 0 }
-    !header && /^\\unrestrict([[:space:]]|$)/ { next }
-    /^COPY[[:space:]].*[[:space:]]FROM[[:space:]]+stdin;/ { copy = 1 }
-    { print }
-  '
+  awk -f "$FILTER_AWK"
 }
 # Normalize a relative path (resolve . and .. lexically). Prints the
 # normalized path, or nothing if it escapes above its starting point.
@@ -164,7 +146,7 @@ fi
 gzip -t "$DB_FILE" 2>/dev/null || fail "database dump is not intact gzip: $(basename "$DB_FILE")"
 # A real pg_dump plain-format file carries this header; garbage SQL or a
 # truncated dump does not get loaded into a database.
-if ! (set +o pipefail; gzip -dc "$DB_FILE" | head -c 65536 | grep -q 'PostgreSQL database dump'); then
+if ! grep -q 'PostgreSQL database dump' < <(gzip -dc "$DB_FILE" | head -c 65536); then
   fail "database dump lacks the pg_dump header (corrupt or not a pg_dump file)"
 fi
 # Validate archive members by name AND type/link target before extraction.
@@ -226,7 +208,7 @@ secret_key_available() {
   [ -n "${ARTEX_SECRET_KEY:-}" ] && return 0
   [ -f "$ROOT/.env" ] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?ARTEX_SECRET_KEY=[^[:space:]#]' "$ROOT/.env"
 }
-if (set +o pipefail; gzip -dc "$DB_FILE" | grep -q 'enc:v1:'); then
+if grep -q 'enc:v1:' < <(gzip -dc "$DB_FILE"); then
   if [ -z "$KEYS_FILE" ] && ! secret_key_available; then
     fail "dump holds encrypted secrets (enc:v1:) but the set has no keys artifact and ARTEX_SECRET_KEY is unset (environment and .env checked); restoring would strand them"
   fi
@@ -244,6 +226,7 @@ fi
 # --- Database preflight: everything checkable, before any modification ------
 COMPOSE_CMD=() PGUSER_NAME="" PGDATABASE_NAME=""
 if [ "$RESTORE_DB" -eq 1 ]; then
+  [ -f "$FILTER_AWK" ] || fail "dump filter missing: $FILTER_AWK (restore.sh needs the full scripts/ directory); nothing was changed"
   if [ -f .env ]; then
     set -a
     # shellcheck disable=SC1091
@@ -285,11 +268,22 @@ chmod 700 "$STAGE"
 [ -n "$KEYS_FILE" ] && tar --no-same-owner --no-same-permissions -xzf "$KEYS_FILE" -C "$STAGE"
 [ -n "$DATA_FILE" ] && tar --no-same-owner --no-same-permissions -xzf "$DATA_FILE" -C "$STAGE"
 if [ -d "$STAGE/keys" ]; then
-  find "$STAGE/keys" -type d -exec chmod 700 {} +
+  # Per-directory chmod (not batched): an archive directory restored
+  # without owner execute (e.g. mode 0600) must be fixed before find
+  # tries to descend into it, or traversal fails for a non-root owner.
+  find "$STAGE/keys" -type d -exec chmod 700 {} \;
   find "$STAGE/keys" -type f -exec chmod 600 {} +
 fi
-# Strip setuid/setgid bits anywhere in restored data.
-[ -d "$STAGE/data" ] && find "$STAGE/data" -perm /6000 -exec chmod a-s {} + 2>/dev/null || true
+if [ -d "$STAGE/data" ]; then
+  # Controlled permissions: guarantee owner access (archive modes like
+  # 0600 on directories would otherwise restore an unusable tree whose
+  # links cannot even be read, and which cleanup cannot remove), without
+  # widening group/world access beyond the umask-masked extraction.
+  find "$STAGE/data" -type d -exec chmod u+rwx {} \;
+  find "$STAGE/data" -type f -exec chmod u+rw {} +
+  # Strip setuid/setgid bits anywhere in restored data.
+  find "$STAGE/data" -perm /6000 -exec chmod a-s {} + 2>/dev/null || true
+fi
 # Refuse up front if either tree would need --force, so a half-restore
 # (keys swapped, data refused) cannot happen.
 for name in keys data; do
