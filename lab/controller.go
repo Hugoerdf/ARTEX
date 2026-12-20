@@ -24,6 +24,8 @@ type Controller struct {
 	seq      int64
 	actions  int
 	events   []RunEvent
+	store    *FileEventStore
+	storeErr error
 }
 
 // NewController validates and seals the manifest. An invalid manifest —
@@ -39,6 +41,22 @@ func NewController(m ScopeManifest) (*Controller, error) {
 	cp.Deny = append([]Target(nil), m.Deny...)
 	cp.Capabilities = append([]string(nil), m.Capabilities...)
 	return &Controller{manifest: cp, hash: cp.Hash(), now: time.Now}, nil
+}
+
+// NewControllerWithStore is NewController with every event persisted to
+// the append-only Event Store as it is appended. If persistence fails,
+// the decision call returns the store error so the caller does not act
+// on an unrecorded allowance (fail-closed).
+func NewControllerWithStore(m ScopeManifest, store *FileEventStore) (*Controller, error) {
+	if store == nil {
+		return nil, fmt.Errorf("%w: event store required", ErrInvalidRecord)
+	}
+	c, err := NewController(m)
+	if err != nil {
+		return nil, err
+	}
+	c.store = store
+	return c, nil
 }
 
 // ManifestHash is the sealed hash to record in the LabRun.
@@ -73,6 +91,9 @@ func (c *Controller) appendLocked(kind EventKind, actor Actor, capability, host 
 	}
 	e.Hash = eventHash(e)
 	c.events = append(c.events, e)
+	if c.store != nil && c.storeErr == nil {
+		c.storeErr = c.store.Append(e)
+	}
 	return e
 }
 
@@ -113,7 +134,7 @@ func (c *Controller) Authorize(a Action) (RunEvent, error) {
 	}
 	c.actions++
 	e := c.appendLocked(EventActionAllowed, a.Actor, a.Capability, a.Host, a.Port, "", at)
-	return e, nil
+	return e, c.storeErr
 }
 
 // RecordFinding validates a Red finding against the sealed manifest and
@@ -130,7 +151,8 @@ func (c *Controller) RecordFinding(f Finding) (RunEvent, error) {
 		e := c.appendLocked(EventActionDenied, ActorRed, f.Capability, f.Host, f.Port, err.Error(), at)
 		return e, err
 	}
-	return c.appendLocked(EventFinding, ActorRed, f.Capability, f.Host, f.Port, f.FindingID, at), nil
+	e := c.appendLocked(EventFinding, ActorRed, f.Capability, f.Host, f.Port, f.FindingID, at)
+	return e, c.storeErr
 }
 
 // RecordDetection validates a Blue detection and appends it.
@@ -145,7 +167,8 @@ func (c *Controller) RecordDetection(d Detection) (RunEvent, error) {
 		e := c.appendLocked(EventActionDenied, ActorBlue, CapDetectionWrite, d.Host, 0, err.Error(), at)
 		return e, err
 	}
-	return c.appendLocked(EventDetection, ActorBlue, CapDetectionWrite, d.Host, 0, d.DetectionID, at), nil
+	e := c.appendLocked(EventDetection, ActorBlue, CapDetectionWrite, d.Host, 0, d.DetectionID, at)
+	return e, c.storeErr
 }
 
 // Events returns a copy of the append-only log.
