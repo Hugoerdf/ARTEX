@@ -148,6 +148,7 @@ type sharedBrowser struct {
 
 	mu           sync.Mutex
 	cmd          *exec.Cmd
+	exited       <-chan struct{} // closed when cmd.Wait returns; never read cmd.ProcessState directly (data race with Wait)
 	conn         *cdpConn
 	cdpProxy     *cdpProxy
 	profileScope string // isolated per-task / per-session scope
@@ -506,7 +507,7 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	}
 
 	b.mu.Lock()
-	b.cmd, b.conn, b.profileScope, b.proxy, b.caSPKI = cmd, conn, scope, proxy, caSPKI
+	b.cmd, b.exited, b.conn, b.profileScope, b.proxy, b.caSPKI = cmd, exited, conn, scope, proxy, caSPKI
 	b.pages = map[string]*sbPage{}
 	b.sessions = map[string]string{}
 	b.captcha = map[string]sbCaptcha{}
@@ -839,11 +840,21 @@ func (b *sharedBrowser) Subscribe() (<-chan []byte, func()) {
 	b.subs[ch] = struct{}{}
 	last := b.last
 	b.mu.Unlock()
+	// Initial status/frame are best-effort like publish: the channel is
+	// already registered, so concurrent dispatch can fill the buffer
+	// before Subscribe returns; blocking here would deadlock the caller
+	// (observed under -race with concurrent publishers).
 	if st, err := json.Marshal(map[string]any{"type": "status", "status": b.Status()}); err == nil {
-		ch <- st
+		select {
+		case ch <- st:
+		default:
+		}
 	}
 	if last != nil {
-		ch <- last
+		select {
+		case ch <- last:
+		default:
+		}
 	}
 	go b.refreshScreencast()
 	return ch, func() {
@@ -860,13 +871,41 @@ func (b *sharedBrowser) Subscribe() (<-chan []byte, func()) {
 // publish sends an event to every subscriber; a slow subscriber drops frames
 // instead of stalling the browser connection.
 func (b *sharedBrowser) publish(ev []byte) {
+	// Snapshot the subscriber set under the lock, then send without it:
+	// Subscribe/cancel mutate the map concurrently with event dispatch,
+	// and holding mu across sends would also stall every other browser
+	// state access behind a slow subscriber. Semantics unchanged: a
+	// subscriber registered after the snapshot misses this event, one
+	// cancelled after it may still receive it (buffered, non-blocking).
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	subs := make([]chan []byte, 0, len(b.subs))
 	for ch := range b.subs {
+		subs = append(subs, ch)
+	}
+	b.mu.Unlock()
+	for _, ch := range subs {
 		select {
 		case ch <- ev:
 		default:
 		}
+	}
+}
+
+// waitExited reports whether the current Chromium main process exited
+// within timeout, via the Wait channel captured at launch. Reading
+// cmd.ProcessState instead would race the Wait goroutine.
+func (b *sharedBrowser) waitExited(timeout time.Duration) bool {
+	b.mu.Lock()
+	exited := b.exited
+	b.mu.Unlock()
+	if exited == nil {
+		return true
+	}
+	select {
+	case <-exited:
+		return true
+	case <-time.After(timeout):
+		return false
 	}
 }
 

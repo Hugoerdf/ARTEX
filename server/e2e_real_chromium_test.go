@@ -487,22 +487,22 @@ func e2eChromiumArtefactGone(err error) bool {
 
 // e2eStopBrowser stops the browser and waits for the main process to
 // actually exit (production Stop kills without waiting; the Wait runs in
-// the CDP pipe goroutine, so ProcessState is the observable signal).
+// the CDP pipe goroutine, so the exited channel is the observable signal).
 // Children may outlive it briefly — e2eProfileDir's retry covers them.
 func e2eStopBrowser(t *testing.T, b *sharedBrowser) {
 	t.Helper()
+	// Capture the exit channel before Stop clears it; waitExited reads it
+	// under b.mu. Never poll cmd.ProcessState: that races cmd.Wait.
 	b.mu.Lock()
-	cmd := b.cmd
+	exited := b.exited
 	b.mu.Unlock()
 	b.Stop()
-	if cmd == nil || cmd.Process == nil {
+	if exited == nil {
 		return
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for cmd.ProcessState == nil && time.Now().Before(deadline) {
-		time.Sleep(50 * time.Millisecond)
-	}
-	if cmd.ProcessState == nil {
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
 		t.Errorf("chromium main process did not exit within 10s of Stop")
 	}
 }
