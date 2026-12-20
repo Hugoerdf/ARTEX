@@ -228,10 +228,13 @@ self.addEventListener("message", async e => {
 
 	b := newSharedBrowser(context.Background(), sharedBrowserConfig{
 		Executable: exe,
-		ProfileDir: t.TempDir(),
+		ProfileDir: e2eProfileDir(t),
 		NoSandbox:  true, // network proof only; see header comment
 	})
-	defer b.Stop()
+	// Cleanup order is LIFO: registered after e2eProfileDir, so the
+	// browser is stopped and waited for BEFORE the profile tree is
+	// removed (see e2eProfileDir).
+	t.Cleanup(func() { e2eStopBrowser(t, b) })
 
 	eval := func(expr string) string {
 		t.Helper()
@@ -427,6 +430,83 @@ self.addEventListener("message", async e => {
 	}
 }
 
+// e2eProfileDir is t.TempDir with a removal that survives Chromium's
+// shutdown race: Stop kills the main process, but zygote/renderer/crashpad
+// children can still be unlinking SingletonSocket & friends while
+// os.RemoveAll walks the tree, and a plain TempDir cleanup then fails the
+// whole test with "unlinkat .../SingletonSocket: no such file or
+// directory" AFTER the proof passed (go-stable, run 50576726564).
+// Removal retries for up to 10s; an ENOENT for a Chromium singleton/
+// runtime artefact is the race itself and is tolerated, any other error
+// that persists past the deadline still fails the test — real cleanup
+// failures are not masked. Register browser stop AFTER calling this
+// (t.Cleanup is LIFO) so the browser is gone before removal starts.
+func e2eProfileDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "artex-e2e-profile-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			err := os.RemoveAll(dir)
+			if err == nil {
+				return
+			}
+			if time.Now().Before(deadline) {
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			if e2eChromiumArtefactGone(err) {
+				if _, serr := os.Stat(dir); os.IsNotExist(serr) {
+					return // tree is gone; only the artefact race remained
+				}
+			}
+			t.Errorf("cleanup profile dir %s: %v", dir, err)
+			return
+		}
+	})
+	return dir
+}
+
+// e2eChromiumArtefactGone reports whether err is an ENOENT unlink of a
+// Chromium runtime artefact (singleton lock/socket/cookie, DevTools port
+// file) — files Chromium children remove themselves during shutdown.
+func e2eChromiumArtefactGone(err error) bool {
+	if !os.IsNotExist(err) {
+		return false
+	}
+	for _, name := range []string{"SingletonSocket", "SingletonLock", "SingletonCookie", "DevToolsActivePort"} {
+		if strings.Contains(err.Error(), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// e2eStopBrowser stops the browser and waits for the main process to
+// actually exit (production Stop kills without waiting; the Wait runs in
+// the CDP pipe goroutine, so ProcessState is the observable signal).
+// Children may outlive it briefly — e2eProfileDir's retry covers them.
+func e2eStopBrowser(t *testing.T, b *sharedBrowser) {
+	t.Helper()
+	b.mu.Lock()
+	cmd := b.cmd
+	b.mu.Unlock()
+	b.Stop()
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for cmd.ProcessState == nil && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if cmd.ProcessState == nil {
+		t.Errorf("chromium main process did not exit within 10s of Stop")
+	}
+}
+
 // e2eLockedBuffer is the proxy audit sink: EgressLogger writes from proxy
 // handler goroutines while the test reads, so every access is mutex-guarded
 // (a plain bytes.Buffer here was the DATA RACE in the -race CI job).
@@ -548,10 +628,10 @@ func TestRealChromiumProductionSandbox(t *testing.T) {
 	}
 	b := newSharedBrowser(context.Background(), sharedBrowserConfig{
 		Executable: exe,
-		ProfileDir: t.TempDir(),
+		ProfileDir: e2eProfileDir(t),
 		NoSandbox:  false, // production default
 	})
-	defer b.Stop()
+	t.Cleanup(func() { e2eStopBrowser(t, b) })
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	if err := b.Ensure(ctx, "g-sandbox", "http://127.0.0.1:9", "", "g-test"); err != nil {
