@@ -1,0 +1,28 @@
+# Staging overlay: isolated, loopback-only, resource-capped rehearsal stack.
+# Use with a dedicated project name and env file, never against production data:
+#   docker compose -p artex-staging --env-file .env.staging \
+#     -f docker-compose.yml -f docker-compose.staging.yml up -d
+# Restore a backup into staging first (docs/OPS.md); staging proves the
+# upgrade/restore path, it is not a public deployment.
+services:
+  postgres:
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 1g }
+  artex:
+    ports: !override
+      - "127.0.0.1:18787:8787"
+      - "127.0.0.1:18788:8788"
+    environment:
+      ARTEX_SANDBOX: required
+    deploy:
+      resources:
+        limits: { cpus: "2.0", memory: 2g }
+    labels:
+      artex.environment: staging
+  artex-runner:
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 1g }
+    labels:
+      artex.environment: staging

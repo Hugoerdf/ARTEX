@@ -208,3 +208,57 @@ What the script does:
 4. Invalidates all existing JWT sessions (both by replacing `jwt.key` and by
    incrementing `auth.password_version`). Restart ARTEX immediately afterwards so
    the running server loads the new keys.
+
+## 6. Operation readiness runbook
+
+Reproducible operation, in order. No step publishes a release; public
+releases remain a separate operator decision.
+
+### Install
+1. `cp .env.example .env`, fill `POSTGRES_PASSWORD` and
+   `ARTEX_RUNNER_TOKEN` (`openssl rand -hex 32`), `chmod 600 .env`.
+2. `scripts/ops-preflight.sh` — fail-closed: secret presence (values never
+   printed), env/key permissions, sandbox required, disk headroom,
+   Docker/Compose/buildx/engine, latest backup manifest verification.
+3. Build both image sets and start (section 1); confirm
+   `curl -fsS http://127.0.0.1:8787/api/health` and the startup
+   `[config] snapshot` line.
+
+### Update
+1. `scripts/backup.sh --with-data --quiesce`, then
+   `scripts/restore.sh --manifest backups/artex-manifest-<ts>.txt --verify-only`.
+2. `ARTEX_UPDATE_BACKUP=1 ./update.sh` (takes its own pre-update backup,
+   rebuilds panel+runner+sandbox images, recreates, and gates success on
+   `/api/health` answering within ~60s).
+3. Rollback is restore-into-empty-database with the previous build
+   (migrations are forward-only, section 3); there is no downgrade path.
+
+### Staging rehearsal
+```bash
+cp .env .env.staging   # staging-only secrets, chmod 600
+scripts/ops-preflight.sh --staging --env-file .env.staging
+docker compose -p artex-staging --env-file .env.staging \
+  -f docker-compose.yml -f docker-compose.staging.yml up -d
+curl -fsS http://127.0.0.1:18787/api/health
+```
+The staging overlay is loopback-only (18787/18788), resource-capped and
+labelled; the dedicated project name keeps its volumes/networks separate.
+Rehearse restore + upgrade in staging before touching production data.
+Tear down with the same `-p artex-staging ... down` (add `-v` only when
+the staging data is disposable).
+
+### Observability
+- Liveness/version/provider health: `GET /api/health`.
+- Logs: `docker compose logs -f artex` (json-file rotation 10m x3 is set
+  in compose), `GET /api/logs`, `/api/logs/stream`, `/api/logs/history`
+  (section 5). Alert on container restart loops, health failures and
+  disk headroom (`ops-preflight.sh --min-free-gb`).
+- The startup `[config] snapshot` line is the effective-config record;
+  diff it after every update.
+
+### Recovery
+1. Stop the stack; keep the failed data/keys aside, never delete first.
+2. Verify the backup manifest (`--verify-only`), restore into a new
+   empty database plus `keys/`/`data/` (section 3), start, health-check.
+3. If keys are lost, sealed secrets are unrecoverable by design: restore
+   the database, generate new keys and re-enter secrets in the UI.
