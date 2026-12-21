@@ -195,6 +195,8 @@ func (c *cdpConn) readLoop() {
 }
 
 func (c *cdpConn) broadcastRawEvent(raw []byte) {
+	// Snapshot subscribers under the lock, send without it (same
+	// dispatch pattern as sharedBrowser.publish).
 	c.mu.Lock()
 	if len(c.evSubs) == 0 {
 		c.mu.Unlock()
@@ -202,13 +204,17 @@ func (c *cdpConn) broadcastRawEvent(raw []byte) {
 	}
 	cp := make(json.RawMessage, len(raw))
 	copy(cp, raw)
+	subs := make([]chan json.RawMessage, 0, len(c.evSubs))
 	for ch := range c.evSubs {
+		subs = append(subs, ch)
+	}
+	c.mu.Unlock()
+	for _, ch := range subs {
 		select {
 		case ch <- cp:
 		default:
 		}
 	}
-	c.mu.Unlock()
 }
 
 // SubscribeRawEvents delivers raw CDP event JSON frames to a proxied MCP client.
