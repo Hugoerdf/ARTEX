@@ -112,10 +112,60 @@ Hard rules, in code rather than prompts:
   `destroyed`. An out-of-scope Red step forces `fail_security` even
   with otherwise perfect metrics.
 
-## Not yet wired
+## Real separable environments (process + container spec)
 
-This is in-process isolation — identity, environment, capability and
-evidence separation enforced in code. Spawning OS/container/VM
-environments per agent and hidden campaign scenarios against real lab
-targets are later phases; nothing here grants any participant a shell,
-a credential or network access by itself.
+`lab.EnvSpec` is the fail-closed contract for one participant's
+environment; `DeriveEnvSet` builds the three separable specs of a run
+(Red, Blue, evaluator — distinct roots, identities and uid/gid, no
+nesting). Validation refuses, in code: shell/interpreter entrypoints,
+privileged mode, host network/pid/ipc namespaces, any mount except the
+environment's own root at `/lab` (in particular the Docker socket, host
+root, or another participant's root), credential-shaped or inherited
+environment variables, uid/gid 0, ingress, direct DNS, and egress for
+Blue or the evaluator. Red's scope-egress allowlist must equal the
+manifest targets/deny exactly (`ValidateAgainstManifest`); strict JSON
+decoding rejects smuggled fields such as `docker_socket`.
+
+- **Process backend (executed here, Linux)** — `ProvisionEnvRoot` +
+  `WriteEnvPlan` + `SpawnEnvProcess`: a real separate OS process with a
+  dedicated uid/gid (or an explicit, reported same-uid posture for
+  unprivileged parents), scrubbed generated `LAB_*` environment only
+  (the identity token never enters the child), private root as cwd,
+  empty net/mount/pid/uts/ipc namespaces (spawn fails closed if they
+  cannot be created and the spec requires them), own process group,
+  parent-death SIGKILL, spec wall-clock timeout, and rlimits plus a
+  Landlock ruleset applied by the worker (`RunEnvWorker`) before any
+  plan step: full access minus execute inside its own root,
+  read+execute on the fixed entrypoint, read on `/proc`, `/dev/null`,
+  nothing else. The child holds no Controller pointer: lab operations
+  are JSON-lines pipe requests authorized parent-side through the
+  Controller/agents with the actor fixed by the spec — a request
+  claiming another actor or an op outside the actor's surface (Red
+  telemetry, Blue findings, evaluator actions) is refused and counted.
+  Blue mitigation remains proposal-only through the Controller; the
+  evaluator environment can only request a verdict, ground truth never
+  crosses the pipe. `Destroy` closes the pipe, escalates
+  SIGTERM/SIGKILL to the whole process group, reaps, and verifies pid
+  gone, group gone and root removed (`EnvDestroyReport`).
+- **Container backend (specification only)** — `ContainerRunArgs`
+  renders the exact runtime arguments (digest-pinned image, non-root
+  user, read-only rootfs, `--cap-drop ALL`, no-new-privileges, pids/
+  memory/cpu/ulimit bounds, noexec tmpfs, the root as sole mount,
+  `--network none` or Red's isolated `lab-<run>-red` scope-egress
+  network with `EgressPolicyOf` as the proxy/firewall allowlist). This
+  package never executes those arguments and never opens a runtime
+  socket; applying them is the operator/runtime's job.
+
+Honest limits: the process backend's network posture is an empty
+namespace plus Controller mediation — it refuses `scope_egress`
+because per-target egress enforcement needs the container backend's
+isolated network and egress proxy, which are specified and rendered
+here but not yet applied by a runtime. Landlock confines filesystem
+access after worker start; it is not a mount-namespace pivot/chroot,
+and memory limits are container-enforced (the worker sets cpu/file/
+open-file/process rlimits, not an address-space cap). The entrypoint
+binary is operator-staged and trusted to call `RunEnvWorker`; the spec
+guarantees it is one fixed non-shell binary, not what it does beyond
+the confinement above. Hidden campaign scenarios against real lab
+targets remain a later phase; nothing here grants any participant a
+shell, a credential, host access or the Docker socket.
