@@ -389,9 +389,11 @@ func TestSideCheckpointPersistsBeforeAdmissionAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx2, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	restarted := &Server{m: f.m, ctx: ctx2, llmCfg: f.s.llmCfg, llmDirect: bound, llmOn: true}
 	restarted.initSideQuestions()
+	// Join the restarted flush goroutine before fixture cleanup closes the
+	// manager; cancelling alone left it racing teardown.
+	defer func() { cancel(); <-restarted.side.done }()
 	if got := waitSide(t, f.m.pg, orphan.ID, "interrupted"); got.Answer != "saved before crash" {
 		t.Fatal("restart discarded partial answer")
 	}
