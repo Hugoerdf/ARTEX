@@ -954,6 +954,16 @@ If the dump contains encrypted secrets but neither `keys/secret.key` nor
 successful, unrestorable backup. With `ARTEX_SECRET_KEY` set, back that value
 up separately; the script never writes it into the archive.
 
+Each backup manifest (format 2) is HMAC-SHA256-signed with a dedicated key
+from `ARTEX_BACKUP_HMAC_KEY`, `ARTEX_BACKUP_HMAC_KEY_FILE`, or the same
+assignments in `.env` (32 bytes, hex or base64; `openssl rand -hex 32`).
+Backup fails before dumping without a valid key, and `scripts/restore.sh`
+verifies the signature before trusting the manifest, so replacing an
+artifact and recomputing its manifest hash is refused. Store a copy of the
+HMAC key separately from the backup set; without it, signed backups cannot
+be restored. Pre-HMAC format 1 manifests need the explicit
+`--allow-unsigned-legacy-manifest` restore flag.
+
 > **With `docker-compose.desktop.yml` (named volumes):** `--with-data` archives the host `./data`
 > directory, not the Docker-managed `data` volume. Back up the named volume directly via
 > `docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp artex:/app/data ./data`

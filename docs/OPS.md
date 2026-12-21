@@ -60,14 +60,29 @@ scripts/backup.sh --with-data --keep 30 # also archive the data/ bind mount
 scripts/backup.sh --with-data --quiesce # stop artex during capture (consistent DB+files)
 ```
 
-Every run writes `backups/artex-manifest-<ts>.txt` (format, creation time,
-quiesced or not, schema migration version, SHA-256 + size per artifact).
+Every run writes `backups/artex-manifest-<ts>.txt` (format 2, creation time,
+quiesced or not, schema migration version, SHA-256 + size per artifact) and
+signs every preceding manifest byte with HMAC-SHA256. The dedicated
+authentication key comes from `ARTEX_BACKUP_HMAC_KEY`,
+`ARTEX_BACKUP_HMAC_KEY_FILE` (a mode-0600 file), or the same assignments in
+`.env` (32 bytes, hex or base64; generate with `openssl rand -hex 32`).
+Backup fails before dumping if no valid key is configured. Store a copy of
+the key separately from the backup set (for example in a password manager):
+without it, restore refuses the set. The archived `keys/secret.key` is
+deliberately not the authentication key, because a key carried inside the
+set cannot authenticate that set. Signing/verifying needs `python3`.
 Artifacts are mode 0600 and contain the secret key plus a full dump: treat
 the backup directory as secret material and protect it at rest accordingly
 (encrypted volume or equivalent); no key material is ever written to logs.
 
-Restore verifies the manifest before touching anything and fails closed on
-tampered, missing, corrupt or loose-permission artifacts:
+Restore verifies the manifest HMAC before trusting any manifest line or
+touching anything, then fails closed on tampered, missing, corrupt or
+loose-permission artifacts. Replacing an artifact and recomputing its hash
+in the manifest, editing manifest metadata, stripping the signature, or
+downgrading to unsigned format 1 all fail verification. Pre-HMAC format 1
+manifests are refused unless the operator explicitly passes
+`--allow-unsigned-legacy-manifest` (a migration escape hatch; unsigned
+hashes detect corruption, not tampering). Format 2 never bypasses the HMAC:
 
 ```bash
 scripts/restore.sh --manifest backups/artex-manifest-<ts>.txt --verify-only
@@ -113,12 +128,8 @@ Back up the key directory as well: without it, JWTs cannot be verified and seale
 secrets cannot be decrypted. Keep it outside the database backup but under the same
 access controls.
 
-Known pending hardening (tracked, not yet implemented): the manifest is
-integrity evidence, not authenticity — per-artifact SHA-256 detects
-corruption relative to the manifest, but whoever can replace an archive
-and the manifest together can recompute hashes; a manifest signature/HMAC
-with the authentication key stored separately from the backup set is still
-owed. The backup set itself is not encrypted at rest (mode 0600 plus the
+Known pending hardening (tracked, not yet implemented): the backup set
+itself is not encrypted at rest (mode 0600 plus the
 encrypted-volume requirement above; `0600` is not encryption). `--quiesce`
 stops the `artex` service, but proof that every writer (workers, MCP
 components with independent lifecycles) has stopped is still owed before
@@ -215,8 +226,10 @@ Reproducible operation, in order. No step publishes a release; public
 releases remain a separate operator decision.
 
 ### Install
-1. `cp .env.example .env`, fill `POSTGRES_PASSWORD` and
-   `ARTEX_RUNNER_TOKEN` (`openssl rand -hex 32`), `chmod 600 .env`.
+1. `cp .env.example .env`, fill `POSTGRES_PASSWORD`,
+   `ARTEX_RUNNER_TOKEN` and `ARTEX_BACKUP_HMAC_KEY`
+   (`openssl rand -hex 32` each), `chmod 600 .env`, and store the backup
+   HMAC key separately from future backup sets.
 2. `scripts/ops-preflight.sh` — fail-closed: secret presence (values never
    printed), env/key permissions, sandbox required, disk headroom,
    Docker/Compose/buildx/engine, latest backup manifest verification.
