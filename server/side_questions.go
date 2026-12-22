@@ -52,39 +52,45 @@ func bindSideProvider(p llm.Provider, cfg agent.Config, id int64, name string) l
 }
 
 func (s *Server) initSideQuestions() {
-	s.side = &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, seen: map[string][2]int64{}, runs: map[string]sideRun{}, done: make(chan struct{})}
+	// Capture state and ctx locally: the publisher closure and the flush
+	// goroutine must never read s.side/s.ctx after init returns. Tests (and
+	// restart fixtures) replace s.ctx and join via state.done during
+	// cleanup; reading the fields from the goroutine raced with that.
+	state := &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, seen: map[string][2]int64{}, runs: map[string]sideRun{}, done: make(chan struct{})}
+	s.side = state
 	if n, err := strconv.Atoi(os.Getenv("ARTEX_BTW_MAX_OUTPUT_TOKENS")); err == nil && n >= 256 && n <= 32768 {
-		s.side.outputTokens = n
+		state.outputTokens = n
 	}
 	if s.m.pg == nil {
-		close(s.side.done)
+		close(state.done)
 		return
 	}
 	if err := s.m.pg.InterruptSideRequests(s.ctx); err != nil {
 		log.Printf("[btw] recover: %v", err)
 	}
 	s.ctx = sidequestion.WithPublisher(s.ctx, func(snap sidequestion.Snapshot) {
-		s.side.mu.Lock()
-		defer s.side.mu.Unlock()
+		state.mu.Lock()
+		defer state.mu.Unlock()
 		key := snap.Parent.Key()
-		old, ok := s.side.seen[key]
+		old, ok := state.seen[key]
 		if ok && (old[0] > snap.RunID || old[0] == snap.RunID && old[1] >= snap.Version) {
 			return
 		}
-		s.side.latest[key] = snap
-		s.side.seen[key] = [2]int64{snap.RunID, snap.Version}
-		s.side.pending[key] = snap
+		state.latest[key] = snap
+		state.seen[key] = [2]int64{snap.RunID, snap.Version}
+		state.pending[key] = snap
 	})
+	ctx := s.ctx
 	go func() {
-		defer close(s.side.done)
+		defer close(state.done)
 		tick := time.NewTicker(250 * time.Millisecond)
 		defer tick.Stop()
 		for {
 			select {
 			case <-tick.C:
-				s.flushSideSnapshots()
-			case <-s.ctx.Done():
-				s.flushSideSnapshots()
+				s.flushSideState(state)
+			case <-ctx.Done():
+				s.flushSideState(state)
 				return
 			}
 		}
@@ -92,28 +98,32 @@ func (s *Server) initSideQuestions() {
 }
 
 func (s *Server) flushSideSnapshots() {
-	if s.side == nil || s.m.pg == nil {
+	s.flushSideState(s.side)
+}
+
+func (s *Server) flushSideState(state *sideQuestionState) {
+	if state == nil || s.m.pg == nil {
 		return
 	}
-	s.side.commands.Lock()
-	defer s.side.commands.Unlock()
-	s.side.mu.Lock()
-	pending := s.side.pending
-	s.side.pending = map[string]sidequestion.Snapshot{}
-	s.side.mu.Unlock()
+	state.commands.Lock()
+	defer state.commands.Unlock()
+	state.mu.Lock()
+	pending := state.pending
+	state.pending = map[string]sidequestion.Snapshot{}
+	state.mu.Unlock()
 	for key, snap := range pending {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		err := s.m.pg.SaveSideSnapshot(ctx, snap)
 		cancel()
-		s.side.mu.Lock()
+		state.mu.Lock()
 		if err == nil || errors.Is(err, db.ErrSideParentGone) {
-			if cur, ok := s.side.latest[key]; ok && cur.RunID == snap.RunID && cur.Version == snap.Version {
-				delete(s.side.latest, key)
+			if cur, ok := state.latest[key]; ok && cur.RunID == snap.RunID && cur.Version == snap.Version {
+				delete(state.latest, key)
 			}
-		} else if newer, ok := s.side.pending[key]; !ok || newer.RunID < snap.RunID || newer.RunID == snap.RunID && newer.Version < snap.Version {
-			s.side.pending[key] = snap
+		} else if newer, ok := state.pending[key]; !ok || newer.RunID < snap.RunID || newer.RunID == snap.RunID && newer.Version < snap.Version {
+			state.pending[key] = snap
 		}
-		s.side.mu.Unlock()
+		state.mu.Unlock()
 		if err != nil && !errors.Is(err, db.ErrSideParentGone) {
 			log.Printf("[btw] checkpoint persistence: %v", err)
 		}

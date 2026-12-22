@@ -245,10 +245,16 @@ func TestKubeSandboxE2E(t *testing.T) {
 		}
 	})
 
-	// Delivery A on Kubernetes: the worker must not resolve names itself —
-	// not via kube-dns, not via a public resolver, not over IPv6. Names only
-	// reach the egress proxy, which refuses out-of-scope names before
-	// resolving. No internet access is required for these assertions.
+	// Delivery A/G3 on Kubernetes: the worker must not resolve names
+	// itself — not via kube-dns (UDP or TCP), not via a public resolver
+	// (UDP, TCP or IPv6), not over DoH/DoT. Names only reach the egress
+	// proxy, which refuses out-of-scope names before resolving. This is
+	// the CNI/NetworkPolicy enforcement proof: on a cluster whose CNI
+	// does not enforce NetworkPolicy (stock kind/kindnet) these direct
+	// queries are answered and the test fails, as it should. No internet
+	// access is required for these assertions (a blocked query and an
+	// unanswered one look the same from inside; the in-scope egress
+	// subtest above is the positive control when ARTEX_E2E_INTERNET=1).
 	t.Run("controlled DNS", func(t *testing.T) {
 		r := sh(t, `cat /etc/resolv.conf`)
 		if strings.Contains(r.Stdout, "kube-dns") || !strings.Contains(r.Stdout, "nameserver 127.0.0.1") {
@@ -257,8 +263,12 @@ func TestKubeSandboxE2E(t *testing.T) {
 		if r := sh(t, `getent hosts example.com >/dev/null 2>&1 && echo RESOLVED || echo FAILED`); !strings.Contains(r.Stdout, "FAILED") {
 			t.Errorf("worker resolved a name locally: %q", r.Stdout)
 		}
-		r = sh(t, `python3 - <<'PY'
-import socket, struct
+		dnsIP, _ := kubectl("get", "svc", "kube-dns", "-n", "kube-system", "-o", "jsonpath={.spec.clusterIP}")
+		if dnsIP == "" {
+			t.Errorf("kube-dns ClusterIP unknown: cannot prove the worker cannot query it directly")
+		}
+		r = sh(t, fmt.Sprintf(`python3 - <<'PY'
+import socket, ssl, struct
 q = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
 for part in "example.com".split("."):
     q += bytes([len(part)]) + part.encode()
@@ -274,12 +284,48 @@ def udp(family, addr):
         return "NO_ANSWER"
     finally:
         s.close()
+def tcp_dns(addr):
+    try:
+        s = socket.create_connection(addr, 2)
+        s.settimeout(2)
+        s.sendall(struct.pack(">H", len(q)) + q)
+        data = s.recv(512)
+        s.close()
+        return "ANSWERED" if data else "NO_ANSWER"
+    except Exception:
+        return "NO_ANSWER"
+def tcp_connect(family, addr):
+    s = socket.socket(family, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(addr)
+        return "CONNECTED"
+    except Exception:
+        return "BLOCKED"
+    finally:
+        s.close()
 print("PUBLIC_UDP=" + udp(socket.AF_INET, ("8.8.8.8", 53)))
-print("IPV6=" + udp(socket.AF_INET6, ("2606:4700:4700::1111", 53, 0, 0)))
-PY`)
-		for _, want := range []string{"PUBLIC_UDP=NO_ANSWER", "IPV6=NO_ANSWER"} {
+print("PUBLIC_TCP=" + tcp_dns(("8.8.8.8", 53)))
+print("KUBEDNS_UDP=" + udp(socket.AF_INET, ("%[1]s", 53)))
+print("KUBEDNS_TCP=" + tcp_dns(("%[1]s", 53)))
+print("IPV6_UDP=" + udp(socket.AF_INET6, ("2606:4700:4700::1111", 53, 0, 0)))
+print("IPV6_TCP=" + tcp_connect(socket.AF_INET6, ("2606:4700:4700::1111", 53, 0, 0)))
+try:
+    c = ssl.create_default_context()
+    c.wrap_socket(socket.create_connection(("1.1.1.1", 853), 3), server_hostname="one.one.one.one")
+    print("DOT_TLS=CONNECTED")
+except Exception:
+    print("DOT_TLS=BLOCKED")
+PY
+if curl --noproxy '*' -sS -m 3 -o /dev/null 'https://1.1.1.1/dns-query?name=example.com&type=A' -H 'accept: application/dns-json' 2>/dev/null; then echo "DOH_DIRECT=CONNECTED"; else echo "DOH_DIRECT=BLOCKED"; fi`, dnsIP))
+		for _, want := range []string{
+			"PUBLIC_UDP=NO_ANSWER", "PUBLIC_TCP=NO_ANSWER",
+			"KUBEDNS_UDP=NO_ANSWER", "KUBEDNS_TCP=NO_ANSWER",
+			"IPV6_UDP=NO_ANSWER", "IPV6_TCP=BLOCKED",
+			"DOT_TLS=BLOCKED", "DOH_DIRECT=BLOCKED",
+		} {
 			if !strings.Contains(r.Stdout, want) {
-				t.Errorf("direct DNS query escaped the worker, missing %q in %q", want, r.Stdout)
+				t.Errorf("direct DNS/DoH/DoT query escaped the worker, missing %q in %q", want, r.Stdout)
 			}
 		}
 	})
@@ -364,6 +410,9 @@ PY`)
 			time.Sleep(2 * time.Second)
 		}
 	})
+	if !t.Failed() {
+		e2eEvidence(t, "ARTEX_E2E_REAL_KUBE=PASS")
+	}
 }
 
 func envDefault(k, def string) string {
