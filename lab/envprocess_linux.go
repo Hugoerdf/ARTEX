@@ -319,7 +319,18 @@ func applyWorkerConfinement(spec EnvSpec) (int, error) {
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return 0, fmt.Errorf("%w: no_new_privs: %v", ErrEnvNotConfined, err)
 	}
-	_, _, errno = unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, fd, 0, 0)
+	// Landlock and no_new_privs are per-thread: without TSYNC another
+	// runtime thread could exec/read outside the ruleset (measured:
+	// the /bin/sh probe intermittently succeeded). TSYNC (ABI >= 4)
+	// synchronizes the restriction across every thread; on older
+	// kernels the worker additionally locks its main goroutine to the
+	// confined thread (RunEnvWorker), which covers plan execution but
+	// not arbitrary goroutines a participant binary might spawn.
+	var flags uintptr
+	if abi >= 4 {
+		flags = 1 // LANDLOCK_RESTRICT_SELF_TSYNC
+	}
+	_, _, errno = unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, fd, flags, 0)
 	if errno != 0 {
 		return 0, fmt.Errorf("%w: landlock_restrict_self: %v", ErrEnvNotConfined, errno)
 	}
