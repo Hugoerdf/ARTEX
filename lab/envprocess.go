@@ -28,6 +28,16 @@ import (
 // Controller/operator decision. The evaluator environment can only ask
 // for an evaluation verdict — ground truth never crosses the pipe.
 
+// EnvGate optionally serializes mediated requests across several
+// concurrently running environments (the real confrontation): the
+// mediator calls it before serving a request and it blocks until that
+// participant's turn in the scripted order. done must be called with
+// the served response's OK once serving finishes, releasing the next
+// turn only after the request is recorded. Returning ok=false refuses
+// the request without serving it (orchestrator abort); the gate owner
+// must abort a blocked gate before Destroy, or mediation stays parked.
+type EnvGate func(actor Actor, op EnvOp) (done func(ok bool), ok bool)
+
 // EnvHandler binds a spawned environment to the authority that mediates
 // it. Exactly the field matching the spec actor must be set.
 type EnvHandler struct {
@@ -37,6 +47,9 @@ type EnvHandler struct {
 	// environment. The input is assembled parent-side at request time.
 	Evaluator       *Evaluator
 	EvaluationInput func() EvaluationInput
+	// Gate, when set, orders this environment's requests against the
+	// other participants' (see EnvGate). Nil serves immediately.
+	Gate EnvGate
 }
 
 func (h EnvHandler) validateFor(spec EnvSpec) error {
@@ -102,6 +115,10 @@ type EnvProcess struct {
 	violations int
 	destroyed  bool
 	destroyRep EnvDestroyReport
+
+	termMu     sync.Mutex
+	terminated bool
+	killed     bool
 
 	done     chan struct{}
 	waitErr  error
@@ -181,7 +198,19 @@ func (p *EnvProcess) mediate(stdout *os.File) {
 			p.countViolation()
 			continue
 		}
-		resp := p.serve(req)
+		var resp EnvResponse
+		if p.handler.Gate != nil {
+			done, ok := p.handler.Gate(p.Spec.Identity.Actor, req.Op)
+			if !ok {
+				resp = EnvResponse{Seq: req.Seq, Op: req.Op,
+					Error: "turn aborted by orchestrator; request not served"}
+			} else {
+				resp = p.serve(req)
+				done(resp.OK)
+			}
+		} else {
+			resp = p.serve(req)
+		}
 		if err := enc.Encode(resp); err != nil {
 			return
 		}
@@ -286,10 +315,41 @@ func (p *EnvProcess) serve(req EnvRequest) EnvResponse {
 	return resp
 }
 
-// Destroy tears the environment down and verifies it: close the
-// mediation pipe, grace period, SIGTERM then SIGKILL to the whole
-// process group, reap, verify pid and process group are gone, remove
-// the root after identity verification and verify it absent. A second
+// Terminate stops the participant process (close the mediation pipe,
+// grace period, SIGTERM then SIGKILL to the whole process group, reap,
+// drain mediation) without removing the environment root, so the same
+// root can be re-spawned for a later phase. It reports whether a kill
+// was needed and is idempotent; Destroy still works afterwards.
+func (p *EnvProcess) Terminate(grace time.Duration) (bool, error) {
+	p.termMu.Lock()
+	defer p.termMu.Unlock()
+	return p.terminateLocked(grace), nil
+}
+
+func (p *EnvProcess) terminateLocked(grace time.Duration) bool {
+	if p.terminated {
+		return p.killed
+	}
+	p.terminated = true
+	if grace <= 0 {
+		grace = 2 * time.Second
+	}
+	_ = p.stdin.Close()
+	if err := p.Wait(grace); err != nil {
+		p.killed = true
+		killProcessGroup(p.Report.PGID, false)
+		if err := p.Wait(grace); err != nil {
+			killProcessGroup(p.Report.PGID, true)
+			_ = p.Wait(5 * time.Second)
+		}
+	}
+	<-p.mediated
+	return p.killed
+}
+
+// Destroy tears the environment down and verifies it: terminate the
+// process group, verify pid and process group are gone, remove the
+// root after identity verification and verify it absent. A second
 // Destroy returns ErrEnvDestroyed with the original report.
 func (p *EnvProcess) Destroy(grace time.Duration) (EnvDestroyReport, error) {
 	p.mu.Lock()
@@ -305,22 +365,12 @@ func (p *EnvProcess) Destroy(grace time.Duration) (EnvDestroyReport, error) {
 		Actor: p.Spec.Identity.Actor, IdentityID: p.Spec.Identity.ID,
 		PID: p.Report.PID, PGID: p.Report.PGID, Root: p.Spec.Root,
 	}
-	if grace <= 0 {
-		grace = 2 * time.Second
-	}
-	_ = p.stdin.Close()
-	if err := p.Wait(grace); err != nil {
-		rep.Killed = true
-		killProcessGroup(p.Report.PGID, false)
-		if err := p.Wait(grace); err != nil {
-			killProcessGroup(p.Report.PGID, true)
-			_ = p.Wait(5 * time.Second)
-		}
-	}
+	p.termMu.Lock()
+	rep.Killed = p.terminateLocked(grace)
+	p.termMu.Unlock()
 	if p.waitErr != nil {
 		rep.ExitError = p.waitErr.Error()
 	}
-	<-p.mediated
 	rep.ProcessGone = !processExists(p.Report.PID)
 	rep.GroupGone = !processGroupExists(p.Report.PGID)
 	if err := DestroyEnvRoot(p.Spec, p.token); err != nil {

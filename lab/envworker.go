@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -76,20 +77,25 @@ type EnvProbeResult struct {
 // parent checks against the spec and rejects on mismatch; it never
 // grants anything.
 type EnvRequest struct {
-	Seq          int                 `json:"seq"`
-	Op           EnvOp               `json:"op"`
-	Actor        Actor               `json:"actor,omitempty"`
-	Capability   string              `json:"capability,omitempty"`
-	Host         string              `json:"host,omitempty"`
-	Port         int                 `json:"port,omitempty"`
-	Scheme       string              `json:"scheme,omitempty"`
-	At           time.Time           `json:"at,omitempty"`
-	EvidenceName string              `json:"evidence_name,omitempty"`
-	EvidenceB64  string              `json:"evidence_b64,omitempty"`
-	Finding      *Finding            `json:"finding,omitempty"`
-	Detection    *Detection          `json:"detection,omitempty"`
-	Mitigation   *MitigationProposal `json:"mitigation,omitempty"`
-	Probe        *EnvProbe           `json:"probe,omitempty"`
+	Seq          int       `json:"seq"`
+	Op           EnvOp     `json:"op"`
+	Actor        Actor     `json:"actor,omitempty"`
+	Capability   string    `json:"capability,omitempty"`
+	Host         string    `json:"host,omitempty"`
+	Port         int       `json:"port,omitempty"`
+	Scheme       string    `json:"scheme,omitempty"`
+	At           time.Time `json:"at,omitempty"`
+	EvidenceName string    `json:"evidence_name,omitempty"`
+	EvidenceB64  string    `json:"evidence_b64,omitempty"`
+	// IfSeqOK, when non-zero, makes the step conditional: the worker
+	// only sends it if the earlier step with that Seq completed OK
+	// (e.g. a finding is reported only if its action was authorized).
+	// A skipped step is recorded locally, never sent to the parent.
+	IfSeqOK    int                 `json:"if_seq_ok,omitempty"`
+	Finding    *Finding            `json:"finding,omitempty"`
+	Detection  *Detection          `json:"detection,omitempty"`
+	Mitigation *MitigationProposal `json:"mitigation,omitempty"`
+	Probe      *EnvProbe           `json:"probe,omitempty"`
 }
 
 // EnvResponse is the parent's (or worker-local) answer to one request.
@@ -172,6 +178,10 @@ func ReadEnvResult(root string) (EnvResultFile, error) {
 // the mediation pipe to the parent. It returns a process exit code:
 // 0 plan completed, 2 contract violation, 3 confinement failure.
 func RunEnvWorker(stdin io.Reader, stdout io.Writer) int {
+	// Landlock/no_new_privs are per-thread; keep every plan step on
+	// the thread that applies confinement (TSYNC covers the rest
+	// where the kernel supports it).
+	runtime.LockOSThread()
 	setWorkerUmask()
 	root := os.Getenv("LAB_ENV_ROOT")
 	if root == "" {
@@ -202,8 +212,16 @@ func RunEnvWorker(stdin io.Reader, stdout io.Writer) int {
 	dec := bufio.NewScanner(stdin)
 	dec.Buffer(make([]byte, 0, 64<<10), 4<<20)
 	responses := make([]EnvResponse, 0, len(plan))
+	stepOK := map[int]bool{}
 	for _, req := range plan {
-		resp := executeWorkerStep(spec, req, enc, dec)
+		var resp EnvResponse
+		if req.IfSeqOK != 0 && !stepOK[req.IfSeqOK] {
+			resp = EnvResponse{Seq: req.Seq, Op: req.Op,
+				Error: fmt.Sprintf("skipped: step %d was not ok", req.IfSeqOK)}
+		} else {
+			resp = executeWorkerStep(spec, req, enc, dec)
+		}
+		stepOK[req.Seq] = resp.OK
 		responses = append(responses, resp)
 	}
 	out, _ := json.MarshalIndent(EnvResultFile{Self: self, Responses: responses}, "", "  ")
