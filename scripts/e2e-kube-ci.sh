@@ -48,9 +48,13 @@ diagnostics() {
 k3d cluster delete "$CLUSTER" >/dev/null 2>&1 || true
 # No traefik/servicelb: nothing here needs ingress or LoadBalancer, and
 # ServiceLB pods are a known NetworkPolicy blind spot (node-origin traffic).
+# Pod/service CIDRs are pinned here, not assumed from k3s defaults, because
+# the helm values below list exactly these ranges in sandbox.clusterCIDRs.
 k3d cluster create "$CLUSTER" --agents 0 --wait --timeout 300s \
   --k3s-arg '--disable=traefik@server:0' \
-  --k3s-arg '--disable=servicelb@server:0'
+  --k3s-arg '--disable=servicelb@server:0' \
+  --k3s-arg '--cluster-cidr=10.42.0.0/16@server:0' \
+  --k3s-arg '--service-cidr=10.43.0.0/16@server:0'
 kubectl --context "$CTX" wait --for=condition=Ready node --all --timeout=180s
 
 # Discover the CIDRs the chart requires instead of hard-coding k3d's
@@ -60,10 +64,17 @@ NODE_IP=$(kubectl --context "$CTX" get nodes \
   -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
 API_IP=$(kubectl --context "$CTX" -n default get svc kubernetes \
   -o jsonpath='{.spec.clusterIP}')
+# First IPv4 subnet: a dual-stack docker network would otherwise hand the
+# chart an IPv6 range where the node range is expected.
 DOCKER_SUBNET=$(docker network inspect "k3d-$CLUSTER" \
-  --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}' | awk '{print $1}')
+  --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}' \
+  | awk '{for (i = 1; i <= NF; i++) if ($i ~ /\./) {print $i; exit}}')
+# The /32 apiServerCIDRs below assume IPv4; fail loudly rather than build
+# wrong CIDRs from an IPv6 node/service address.
+case "$NODE_IP" in *.*) ;; *) NODE_IP="" ;; esac
+case "$API_IP" in *.*) ;; *) API_IP="" ;; esac
 if [ -z "$NODE_IP" ] || [ -z "$API_IP" ] || [ -z "$DOCKER_SUBNET" ]; then
-  echo "e2e-kube-ci: could not discover node/api/docker addresses" >&2
+  echo "e2e-kube-ci: could not discover IPv4 node/api/docker addresses" >&2
   exit 1
 fi
 echo "node=$NODE_IP api=$API_IP docker_subnet=$DOCKER_SUBNET"
@@ -83,6 +94,13 @@ kubectl --context "$CTX" -n "$NS" create secret generic artex-secrets \
   --from-literal=ARTEX_RUNNER_TOKEN="$RUNNER_TOKEN"
 
 echo "== helm install"
+# No --rollback-on-failure/--atomic here, deliberately: values.yaml asks for
+# it on real installs so a failed install cannot leave the runner running
+# without admission policies, but this cluster is throwaway (deleted by the
+# trap, fake secrets) and rolling back would destroy the pods diagnostics()
+# needs to explain the failure.
+# apiServerCIDRs: the kubernetes Service IP plus the node IP, which in this
+# single-server k3d cluster is also the API server endpoint address.
 if ! helm --kube-context "$CTX" install artex deploy/helm/artex -n "$NS" \
   --set images.tag=ci \
   --set images.pullPolicy=Never \
@@ -99,10 +117,19 @@ if ! helm --kube-context "$CTX" install artex deploy/helm/artex -n "$NS" \
 fi
 RUNNER_DEPLOY=$(kubectl --context "$CTX" -n "$NS" get deploy \
   -l app.kubernetes.io/component=runner -o jsonpath='{.items[0].metadata.name}')
+if [ -z "$RUNNER_DEPLOY" ]; then
+  echo "e2e-kube-ci: no runner deployment in namespace $NS" >&2
+  diagnostics
+  exit 1
+fi
 kubectl --context "$CTX" -n "$NS" rollout status "deploy/$RUNNER_DEPLOY" --timeout=300s
 
 echo "== TestKubeSandboxE2E (required, marker-checked)"
+# A marker left by an earlier run in a reused evidence dir must never
+# satisfy the grep below for a test that did not run this time.
+rm -f "$EVIDENCE_DIR/ARTEX_E2E_REAL_KUBE=PASS.txt"
 if ! ARTEX_SANDBOX_KUBE_E2E=1 \
+  ARTEX_E2E_REAL_REQUIRED=1 \
   ARTEX_RUNNER_TOKEN="$RUNNER_TOKEN" \
   ARTEX_E2E_NAMESPACE="$NS" \
   ARTEX_E2E_KUBECONTEXT="$CTX" \

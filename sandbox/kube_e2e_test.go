@@ -15,16 +15,24 @@ import (
 
 // TestKubeSandboxE2E drives a real artex-runner deployed by the Helm chart with
 // backend=kubernetes, through its HTTP API, and inspects the cluster with kubectl.
-// scripts/e2e-g.sh kube runs it. Enable with:
+// scripts/e2e-g.sh kube runs it against an existing deployment;
+// scripts/e2e-kube-ci.sh builds the whole throwaway k3d cluster for CI.
+// Enable with:
 //
 //	ARTEX_SANDBOX_KUBE_E2E=1
 //	ARTEX_RUNNER_TOKEN=...                   (the release's ARTEX_RUNNER_TOKEN)
 //	ARTEX_E2E_NAMESPACE=artex
 //	ARTEX_E2E_KUBECONTEXT=k3d-artex          (optional)
 //	ARTEX_E2E_INTERNET=1                     (optional: test allowed egress to example.com)
+//
+// With ARTEX_E2E_REAL_REQUIRED=1 (the kube-e2e CI job) a missing opt-in is a
+// failure, not a skip: the job exists to produce this proof, and a green run
+// that silently skipped it would prove nothing. The ordinary go CI job sets
+// REQUIRED for its Docker/Chromium proofs and therefore -skips this test by
+// name; it deploys no cluster.
 func TestKubeSandboxE2E(t *testing.T) {
 	if os.Getenv("ARTEX_SANDBOX_KUBE_E2E") != "1" {
-		t.Skip("set ARTEX_SANDBOX_KUBE_E2E=1 (see scripts/e2e-g.sh kube)")
+		e2eSkipOrFail(t, "set ARTEX_SANDBOX_KUBE_E2E=1 (see scripts/e2e-kube-ci.sh)")
 	}
 	ns := envDefault("ARTEX_E2E_NAMESPACE", "artex")
 	kctx := os.Getenv("ARTEX_E2E_KUBECONTEXT")
@@ -227,7 +235,10 @@ func TestKubeSandboxE2E(t *testing.T) {
 
 	t.Run("in-scope egress through proxy", func(t *testing.T) {
 		if os.Getenv("ARTEX_E2E_INTERNET") != "1" {
-			t.Skip("set ARTEX_E2E_INTERNET=1 to test egress to example.com")
+			// Under REQUIRED the marker must not be earned without this
+			// positive control: blocked-egress assertions alone cannot
+			// distinguish enforcement from a dead proxy.
+			e2eSkipOrFail(t, "set ARTEX_E2E_INTERNET=1 to test egress to example.com")
 		}
 		r := run(t, ExecRequest{Argv: []string{"bash", "-c", `curl -s -o /dev/null -w '%{http_code}' --max-time 20 https://example.com`},
 			ScopeDomains: []string{"example.com"}})

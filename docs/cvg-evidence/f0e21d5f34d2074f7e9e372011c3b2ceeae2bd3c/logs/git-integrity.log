@@ -1,0 +1,6 @@
+$ git rev-parse HEAD
+f0e21d5f34d2074f7e9e372011c3b2ceeae2bd3c
+$ git rev-parse HEAD^{tree}
+86954828333818abdf76ec8fa171bdeb736ef766
+$ git status --porcelain
+(árvore limpa: sim)

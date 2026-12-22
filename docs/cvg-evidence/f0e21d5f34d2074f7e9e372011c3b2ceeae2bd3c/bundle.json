@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "commit": "f0e21d5f34d2074f7e9e372011c3b2ceeae2bd3c",
+  "generated_at": "2026-12-22T23:45:03Z",
+  "findings": {
+    "p0_open": 0,
+    "p1_open": 1
+  },
+  "criteria": [
+    {
+      "id": "CVG-01",
+      "status": "pass",
+      "evidence": [
+        {
+          "kind": "git-integrity",
+          "sha": "f0e21d5f34d2074f7e9e372011c3b2ceeae2bd3c",
+          "result": "pass",
+          "skipped": false,
+          "command": "git rev-parse HEAD; git rev-parse HEAD^{tree}; git status --porcelain",
+          "log": "logs/git-integrity.log",
+          "log_sha256": "6191642e438d22f8409ca6659adc2b0741e7d098cb20ff3dd16a9467ddc30096",
+          "finished_at": "2026-12-22T23:45:03Z"
+        }
+      ]
+    },
+    {
+      "id": "CVG-02",
+      "status": "fail",
+      "evidence": []
+    },
+    {
+      "id": "CVG-03",
+      "status": "fail",
+      "evidence": []
+    },
+    {
+      "id": "CVG-04",
+      "status": "fail",
+      "evidence": []
+    },
+    {
+      "id": "CVG-05",
+      "status": "fail",
+      "evidence": []
+    },
+    {
+      "id": "CVG-06",
+      "status": "fail",
+      "evidence": []
+    },
+    {
+      "id": "CVG-07",
+      "status": "fail",
+      "evidence": []
+    },
+    {
+      "id": "CVG-08",
+      "status": "fail",
+      "evidence": []
+    },
+    {
+      "id": "CVG-09",
+      "status": "fail",
+      "evidence": []
+    },
+    {
+      "id": "CVG-10",
+      "status": "fail",
+      "evidence": []
+    },
+    {
+      "id": "CVG-11",
+      "status": "fail",
+      "evidence": []
+    },
+    {
+      "id": "CVG-12",
+      "status": "fail",
+      "evidence": []
+    }
+  ]
+}
