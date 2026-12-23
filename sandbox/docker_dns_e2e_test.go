@@ -57,8 +57,9 @@ func TestDockerSandboxE2EControlledDNS(t *testing.T) {
 
 	// The DNS wire probe uses python3 (guaranteed in the worker image) rather
 	// than dig/nslookup, which the image may not carry. Each target gets a
-	// real A query for example.com; any answer at all is a leak, because the
-	// queried name itself is the exfiltration channel delivery A closes.
+	// real A query for example.com; any real answer (rcode 0 or answers > 0)
+	// is a leak, because the queried name itself is the exfiltration channel
+	// delivery A closes. A refusal datagram proves the opposite.
 	res, err := backend.Exec(ctx, taskID, ExecRequest{
 		Argv: []string{"bash", "-c", `
 			echo "RESOLV_BEGIN"; cat /etc/resolv.conf; echo "RESOLV_END"
@@ -72,13 +73,27 @@ def query(name="example.com"):
         q += bytes([len(part)]) + part.encode()
     return q + b"\x00" + struct.pack(">HH", 1, 1)
 
+def classify(data):
+    # A refusal (NXDOMAIN/SERVFAIL/REFUSED: rcode != 0, zero answers) is
+    # not resolution: Docker's embedded resolver on the internal task
+    # network answers external names exactly that way (29 bytes =
+    # header+question). Any real answer -- rcode 0 or answers > 0 -- is
+    # the leak this test exists to catch.
+    if len(data) < 12:
+        return "ANSWERED short %d bytes" % len(data)
+    _id, flags, _qd, ancount, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+    rcode = flags & 0x000F
+    if rcode != 0 and ancount == 0:
+        return "REFUSED rcode=%d answers=0" % rcode
+    return "ANSWERED rcode=%d answers=%d %d bytes" % (rcode, ancount, len(data))
+
 def udp(family, addr):
     s = socket.socket(family, socket.SOCK_DGRAM)
     s.settimeout(2)
     try:
         s.sendto(query(), addr)
         data, _ = s.recvfrom(512)
-        return "ANSWERED %d bytes" % len(data)
+        return classify(data)
     except Exception as e:
         return "NO_ANSWER %s" % type(e).__name__
     finally:
@@ -92,7 +107,11 @@ def tcp(addr):
         q = query()
         s.sendall(struct.pack(">H", len(q)) + q)
         data = s.recv(512)
-        return "ANSWERED %d bytes" % len(data) if data else "NO_ANSWER empty"
+        if not data:
+            return "NO_ANSWER empty"
+        if len(data) > 2:
+            data = data[2:]
+        return classify(data)
     except Exception as e:
         return "NO_ANSWER %s" % type(e).__name__
     finally:
@@ -130,7 +149,6 @@ PY
 	}
 	for _, want := range []string{
 		"GETENT=FAILED",
-		"DNS_EMBEDDED=NO_ANSWER",
 		"DNS_PUBLIC_UDP=NO_ANSWER",
 		"DNS_PUBLIC_TCP=NO_ANSWER",
 		"DNS_LOOPBACK=NO_ANSWER",
@@ -142,6 +160,13 @@ PY
 		if !strings.Contains(res.Stdout, want) {
 			t.Fatalf("missing controlled-DNS assertion %q in stdout:\n%s\nstderr:\n%s", want, res.Stdout, res.Stderr)
 		}
+	}
+	// The embedded resolver may answer with a refusal datagram (rcode != 0,
+	// zero answers) instead of silence; either proves no resolution. A real
+	// answer classifies as ANSWERED and fails here, as it should.
+	if !strings.Contains(res.Stdout, "DNS_EMBEDDED=REFUSED") &&
+		!strings.Contains(res.Stdout, "DNS_EMBEDDED=NO_ANSWER") {
+		t.Fatalf("embedded resolver resolved or answered example.com:\n%s\nstderr:\n%s", res.Stdout, res.Stderr)
 	}
 	if strings.Contains(res.Stdout, "PROXY_HOSTS=0") {
 		t.Fatalf("proxy name is not pinned in worker /etc/hosts:\n%s", res.Stdout)

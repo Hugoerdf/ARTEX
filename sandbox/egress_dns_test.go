@@ -41,14 +41,6 @@ func TestEgressProxyReportsDNSFailureApartFromScopeRefusal(t *testing.T) {
 		}
 		return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
 	}
-	// A closed local port for the upstream failure case.
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	closedPort := l.Addr().(*net.TCPAddr).Port
-	l.Close()
-
 	ep := NewEgressProxy(pol)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -86,6 +78,16 @@ func TestEgressProxyReportsDNSFailureApartFromScopeRefusal(t *testing.T) {
 	if code, _ := status("http://outside.example/"); code != http.StatusForbidden {
 		t.Fatalf("out-of-scope host = %d, want 403", code)
 	}
+	// A closed local port for the upstream failure case, allocated only
+	// after every proxy listener is bound: freeing it earlier let the OS
+	// hand the same ephemeral port to a proxy listener, and the proxy
+	// then dialed itself and answered 400 instead of 502.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := l.Addr().(*net.TCPAddr).Port
+	l.Close()
 	if code, _ := status("http://closed.target.test:" + itoa(closedPort) + "/"); code != http.StatusBadGateway {
 		t.Fatalf("unreachable upstream = %d, want 502", code)
 	}
