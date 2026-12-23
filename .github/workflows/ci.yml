@@ -303,7 +303,7 @@ jobs:
           tmp="$(mktemp -d)"
           curl -fsSLo "$tmp/k3d-linux-amd64" https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64
           curl -fsSLo "$tmp/checksums.txt" https://github.com/k3d-io/k3d/releases/download/v5.9.0/checksums.txt
-          (cd "$tmp" && grep ' k3d-linux-amd64$' checksums.txt | sha256sum -c -)
+          (cd "$tmp" && awk '$2 ~ /k3d-linux-amd64$/ {print $1 "  k3d-linux-amd64"}' checksums.txt | sha256sum -c -)
           curl -fsSLo "$tmp/kubectl" https://dl.k8s.io/release/v1.35.12/bin/linux/amd64/kubectl
           curl -fsSLo "$tmp/kubectl.sha256" https://dl.k8s.io/release/v1.35.12/bin/linux/amd64/kubectl.sha256
           echo "$(cat "$tmp/kubectl.sha256")  $tmp/kubectl" | sha256sum -c -
