@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,8 +38,13 @@ func TestSharedBrowserE2ENetGuard(t *testing.T) {
 	}
 
 	var blockedHits atomic.Int64
+	var blockedPathsMu sync.Mutex
+	var blockedPaths []string
 	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blockedHits.Add(1)
+		blockedPathsMu.Lock()
+		blockedPaths = append(blockedPaths, r.Method+" "+r.URL.Path)
+		blockedPathsMu.Unlock()
 		fmt.Fprint(w, "BLOCKED_ORIGIN_REACHED")
 	}))
 	defer blocked.Close()
@@ -95,7 +101,10 @@ try { new WebSocket("%s/ws"); } catch (e) {}
 		// Give refused attempts time to (incorrectly) arrive before judging.
 		time.Sleep(2 * time.Second)
 		if n := blockedHits.Load(); n != 0 {
-			t.Fatalf("%s: refused origin received %d hits, want 0", stage, n)
+			blockedPathsMu.Lock()
+			paths := strings.Join(blockedPaths, ", ")
+			blockedPathsMu.Unlock()
+			t.Fatalf("%s: refused origin received %d hits (%s), want 0", stage, n, paths)
 		}
 	}
 

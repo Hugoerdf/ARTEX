@@ -143,8 +143,9 @@ type sharedBrowser struct {
 	parent context.Context
 	cfg    sharedBrowserConfig
 
-	launchMu sync.Mutex // serializes Ensure/stop
-	castMu   sync.Mutex // serializes refreshScreencast
+	launchMu  sync.Mutex // serializes Ensure/stop
+	castMu    sync.Mutex // serializes refreshScreencast
+	sessionMu sync.Mutex // serializes attach+Fetch.enable so a cached session always has the guard live
 
 	mu           sync.Mutex
 	cmd          *exec.Cmd
@@ -803,10 +804,19 @@ func (b *sharedBrowser) newestPageLocked() string {
 }
 
 // session attaches to a page target (flatten mode) and returns its session id.
+// Attach and Fetch.enable are serialized under sessionMu and the session is
+// cached only after Fetch.enable succeeds: a cached session therefore always
+// has the egress guard live. Caching first let a concurrent Navigate reuse
+// the session and load the page before interception was armed, so the first
+// subresource/fetch/WebSocket attempt escaped unguarded (CI browser-negatives:
+// refused origin received 1 hit). Fetch.enable failure is fail-closed.
 func (b *sharedBrowser) session(ctx context.Context, targetID string) (string, *cdpConn, error) {
+	b.sessionMu.Lock()
+	defer b.sessionMu.Unlock()
 	b.mu.Lock()
 	conn := b.conn
 	sid := b.sessions[targetID]
+	guard := b.netGuard
 	b.mu.Unlock()
 	if conn == nil {
 		return "", nil, errors.New("the shared browser is not running")
@@ -824,17 +834,21 @@ func (b *sharedBrowser) session(ctx context.Context, targetID string) (string, *
 	if err := json.Unmarshal(raw, &r); err != nil || r.SessionID == "" {
 		return "", nil, errors.New("attach to tab failed")
 	}
-	b.mu.Lock()
-	b.sessions[targetID] = r.SessionID
-	guard := b.netGuard
-	b.mu.Unlock()
 	if guard != nil {
 		// Intercept every request on this session (redirects, subresources,
 		// WebSocket handshakes) for the egress guard in onEvent.
-		_, _ = conn.Call(ctx, r.SessionID, "Fetch.enable", map[string]any{
+		if _, err := conn.Call(ctx, r.SessionID, "Fetch.enable", map[string]any{
 			"patterns": []map[string]any{{"urlPattern": "*"}},
-		})
+		}); err != nil {
+			return "", nil, fmt.Errorf("arm egress guard on tab: %w", err)
+		}
 	}
+	b.mu.Lock()
+	// Cache only if this browser generation is still current.
+	if b.conn == conn {
+		b.sessions[targetID] = r.SessionID
+	}
+	b.mu.Unlock()
 	return r.SessionID, conn, nil
 }
 
@@ -1165,7 +1179,17 @@ func (b *sharedBrowser) Navigate(ctx context.Context, action, target string) err
 		if u == "" {
 			u = "about:blank"
 		}
-		raw, err := conn.Call(ctx, "", "Target.createTarget", map[string]any{"url": u})
+		b.mu.Lock()
+		guarded := b.netGuard != nil
+		b.mu.Unlock()
+		createURL := u
+		if guarded {
+			// Create blank, arm Fetch interception, only then navigate:
+			// creating the target with the URL starts loading before the
+			// guard session exists, so first requests escape unguarded.
+			createURL = "about:blank"
+		}
+		raw, err := conn.Call(ctx, "", "Target.createTarget", map[string]any{"url": createURL})
 		if err != nil {
 			return err
 		}
@@ -1178,6 +1202,14 @@ func (b *sharedBrowser) Navigate(ctx context.Context, action, target string) err
 			b.viewed, b.pinned = r.TargetID, true
 			b.mu.Unlock()
 			go b.refreshScreencast()
+			if guarded && u != "about:blank" {
+				sid, conn, err := b.session(ctx, r.TargetID)
+				if err != nil {
+					return err
+				}
+				_, err = conn.Call(ctx, sid, "Page.navigate", map[string]any{"url": u})
+				return err
+			}
 		}
 		return nil
 	case "close_tab":

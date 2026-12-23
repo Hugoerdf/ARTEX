@@ -274,6 +274,84 @@ func fakeRunningWithConfig(cfg sharedBrowserConfig) *sharedBrowser {
 	return b
 }
 
+// TestSharedBrowserSessionWaitsForGuardArming: a concurrent session() caller
+// (e.g. Navigate) must not receive the session before Fetch.enable has
+// completed, or the page loads with the egress guard not yet armed and the
+// first subresource/fetch/WebSocket request escapes (CI browser-negatives).
+func TestSharedBrowserSessionWaitsForGuardArming(t *testing.T) {
+	c2pR, c2pW := io.Pipe()
+	p2cR, p2cW := io.Pipe()
+	enableSeen := make(chan struct{})
+	releaseEnable := make(chan struct{})
+	go func() {
+		defer c2pW.Close()
+		tr := newPipeCDPTransport(c2pW, p2cR)
+		for {
+			raw, err := tr.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     int64  `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(raw, &req) != nil {
+				continue
+			}
+			result := map[string]any{}
+			switch req.Method {
+			case "Target.attachToTarget":
+				result["sessionId"] = "sess-1"
+			case "Fetch.enable":
+				close(enableSeen)
+				<-releaseEnable
+			}
+			resp, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
+			if err := tr.WriteMessage(resp); err != nil {
+				return
+			}
+		}
+	}()
+
+	b := newSharedBrowser(context.Background(), sharedBrowserConfig{})
+	b.conn = newPipeCDP(p2cW, c2pR, nil)
+	defer b.conn.Close()
+	b.netGuard = func(context.Context, string) error { return nil }
+
+	type res struct {
+		sid string
+		err error
+	}
+	first := make(chan res, 1)
+	go func() {
+		sid, _, err := b.session(context.Background(), "target-1")
+		first <- res{sid, err}
+	}()
+	<-enableSeen // attach done, Fetch.enable in flight, not yet armed
+
+	second := make(chan res, 1)
+	go func() {
+		sid, _, err := b.session(context.Background(), "target-1")
+		second <- res{sid, err}
+	}()
+	select {
+	case r := <-second:
+		t.Fatalf("second session() returned %+v before Fetch.enable completed; guard not armed", r)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(releaseEnable)
+	for name, ch := range map[string]chan res{"first": first, "second": second} {
+		select {
+		case r := <-ch:
+			if r.err != nil || r.sid != "sess-1" {
+				t.Fatalf("%s session() = %+v, want sess-1", name, r)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s session() did not return after Fetch.enable", name)
+		}
+	}
+}
+
 // TestSharedBrowserCDPIsolationAndAuth verifies that the server-owned CDP proxy
 // blocks unauthenticated requests (e.g. agent Bash probing localhost), allows
 // authenticated per-run WebSocket RPC over pipe transport, blocks while the
