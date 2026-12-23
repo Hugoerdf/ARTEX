@@ -55,8 +55,10 @@ var Criteria = []Criterion{
 // requiredMarkers binds evidence kinds to a marker that must appear in the
 // log, so a green-but-skipped or wrong test cannot satisfy the criterion.
 var requiredMarkers = map[string]string{
-	"docker-dns-egress": "ARTEX_E2E_REAL_DOCKER=PASS",
-	"chromium-egress":   "ARTEX_E2E_REAL_CHROMIUM=PASS",
+	"docker-dns-egress":    "ARTEX_E2E_REAL_DOCKER=PASS",
+	"chromium-egress":      "ARTEX_E2E_REAL_CHROMIUM=PASS",
+	"kube-cni-enforcement": "ARTEX_E2E_REAL_KUBE=PASS",
+	"sandbox-production":   "ARTEX_E2E_REAL_CHROMIUM_SANDBOX=PASS",
 }
 
 // Evidence is one proof record. Log is a path relative to the bundle file;

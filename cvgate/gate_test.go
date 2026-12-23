@@ -212,3 +212,50 @@ func TestUnknownDuplicateAndMissingCriteriaFail(t *testing.T) {
 		t.Fatal("critério ausente passou")
 	}
 }
+
+// CVG-06 (kube) e CVG-07 (sandbox de produção) exigem os marcadores que
+// os produtores reais emitem (sandbox/kube_e2e_test.go via
+// scripts/e2e-kube-ci.sh; server/e2e_real_chromium_test.go). Sem eles,
+// um log qualquer com hash certo satisfazia o critério.
+func TestKubeAndSandboxMarkersRequired(t *testing.T) {
+	if requiredMarkers["kube-cni-enforcement"] != "ARTEX_E2E_REAL_KUBE=PASS" {
+		t.Fatal("marcador kube em falta/errado em requiredMarkers")
+	}
+	if requiredMarkers["sandbox-production"] != "ARTEX_E2E_REAL_CHROMIUM_SANDBOX=PASS" {
+		t.Fatal("marcador sandbox-production em falta/errado em requiredMarkers")
+	}
+	strip := func(b *Bundle, dir string, critIdx, evIdx int) {
+		ev := &b.Criteria[critIdx].Evidence[evIdx]
+		content := "ok sem marcador\n"
+		if err := os.WriteFile(filepath.Join(dir, ev.Log), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256([]byte(content))
+		ev.LogSHA256 = hex.EncodeToString(sum[:])
+	}
+	dir := t.TempDir()
+	b := fullBundle(t, dir)
+	strip(b, dir, 5, 0) // CVG-06 kube-cni-enforcement
+	if result(t, Evaluate(b, dir, testCommit, true), "CVG-06").Pass {
+		t.Fatal("CVG-06 passou sem marcador ARTEX_E2E_REAL_KUBE=PASS")
+	}
+	dir2 := t.TempDir()
+	b2 := fullBundle(t, dir2)
+	strip(b2, dir2, 6, 1) // CVG-07 sandbox-production
+	if result(t, Evaluate(b2, dir2, testCommit, true), "CVG-07").Pass {
+		t.Fatal("CVG-07 passou sem marcador ARTEX_E2E_REAL_CHROMIUM_SANDBOX=PASS")
+	}
+	// O marcador de sandbox não satisfaz chromium-egress nem vice-versa.
+	dir3 := t.TempDir()
+	b3 := fullBundle(t, dir3)
+	ev := &b3.Criteria[4].Evidence[0]
+	content := "ARTEX_E2E_REAL_CHROMIUM_SANDBOX=PASS\n"
+	if err := os.WriteFile(filepath.Join(dir3, ev.Log), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(content))
+	ev.LogSHA256 = hex.EncodeToString(sum[:])
+	if result(t, Evaluate(b3, dir3, testCommit, true), "CVG-05").Pass {
+		t.Fatal("marcador sandbox satisfez chromium-egress")
+	}
+}

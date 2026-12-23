@@ -1,0 +1,87 @@
+{
+  "commit": "f0e21d5f34d2074f7e9e372011c3b2ceeae2bd3c",
+  "tree": "86954828333818abdf76ec8fa171bdeb736ef766",
+  "collected_at": "2026-12-22T23:45:02Z",
+  "findings": {
+    "p0_open": 0,
+    "p1_open": 1,
+    "source": "contagem P0/P1 não verificada nesta lane; p1_open=1 é bloqueio fail-closed até auditoria, não um P1 identificado"
+  },
+  "tools_present": {
+    "go": true,
+    "docker": false,
+    "kubectl": false,
+    "helm": false,
+    "k3d": false,
+    "chromium": false,
+    "chromium-browser": false,
+    "google-chrome": false,
+    "shellcheck": false,
+    "node": true,
+    "python3": true,
+    "psql": false,
+    "govulncheck": false
+  },
+  "accepted": [
+    "git-integrity"
+  ],
+  "accepted_provenance": {},
+  "rejected": [],
+  "probe_failures": [
+    {
+      "kind": "e1-postgres",
+      "reason": "ARTEX_PG_DSN não definido: PostgreSQL real indisponível"
+    },
+    {
+      "kind": "kube-cni-enforcement",
+      "reason": "marcador obrigatório ausente: ARTEX_E2E_REAL_KUBE=PASS; exit 1 (log em failed/kube-cni-enforcement.log)"
+    }
+  ],
+  "missing": {
+    "CVG-02": [
+      "ci-go",
+      "ci-go-stable",
+      "ci-govulncheck",
+      "ci-python",
+      "ci-shell-f4",
+      "ci-web"
+    ],
+    "CVG-03": [
+      "e1-postgres"
+    ],
+    "CVG-04": [
+      "docker-dns-egress",
+      "docker-dns-negatives"
+    ],
+    "CVG-05": [
+      "browser-negatives",
+      "chromium-egress"
+    ],
+    "CVG-06": [
+      "docker-only-restriction",
+      "kube-cni-enforcement"
+    ],
+    "CVG-07": [
+      "sandbox-confinement",
+      "sandbox-production"
+    ],
+    "CVG-08": [
+      "cdp-identity"
+    ],
+    "CVG-09": [
+      "reliability-recovery"
+    ],
+    "CVG-10": [
+      "backup-restore-roundtrip",
+      "restore-fault-injection"
+    ],
+    "CVG-11": [
+      "model-api-key",
+      "model-reply-by-link"
+    ],
+    "CVG-12": [
+      "advisor-degradation",
+      "core-without-advisor"
+    ]
+  }
+}

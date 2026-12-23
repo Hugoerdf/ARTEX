@@ -14,6 +14,28 @@ go run ./cmd/artex-cvgate -evidence bundle.json -repo .    # exit 0=PASS, 1=FAIL
 go run ./cmd/artex-cvgate -evidence bundle.json -format json
 ```
 
+Recolha reproduzível (checkout limpo em HEAD == commit avaliado, saída
+fora do repositório):
+
+```sh
+python3 scripts/cvg-evidence-collect.py --repo . --commit <sha40> \
+    --out /tmp/cvg-bundle --p0-open N --p1-open N \
+    --findings-source "onde a contagem foi verificada" \
+    [--import-dir DIR] [--probe KIND ...]
+```
+
+O coletor só aceita evidência do SHA exato, sem skip e com marcador
+obrigatório; o resto fica em `collection.json` como rejeitado/em falta.
+Evidência de CI entra por `--import-dir`: pares `<kind>.log` +
+`<kind>.json` (sidecar do produtor com `kind`, `sha`, `result`,
+`skipped`, `command`, `finished_at`; `log_sha256` opcional tem de
+conferir com os bytes do log, proveniência opcional `source`/`run_id`/
+`run_url`/`workflow`/`job` fica em `collection.json`, nunca no bundle).
+Probes locais existem só para kinds cuja prova canónica é um comando
+real no host (`e1-postgres`, `docker-dns-egress`, `chromium-egress`,
+`sandbox-production`, `kube-cni-enforcement`); os restantes são
+import-only. Bundles por SHA em `docs/cvg-evidence/<sha>/`.
+
 ## Regras (fail-closed)
 
 - Exatamente os 12 critérios CVG-01..12, sem duplicados nem desconhecidos.
@@ -23,8 +45,12 @@ go run ./cmd/artex-cvgate -evidence bundle.json -format json
   `skipped: false`, comando não vazio, `finished_at` RFC 3339, log relativo
   ao bundle (sem escapar do diretório) com `log_sha256` conferido.
 - Logs com linha `--- SKIP`/`SKIP` reprovam a evidência, mesmo com hash certo.
-- `docker-dns-egress` exige o marcador `ARTEX_E2E_REAL_DOCKER=PASS` no log;
-  `chromium-egress` exige `ARTEX_E2E_REAL_CHROMIUM=PASS`.
+- Marcadores obrigatórios no log: `docker-dns-egress` →
+  `ARTEX_E2E_REAL_DOCKER=PASS`, `chromium-egress` →
+  `ARTEX_E2E_REAL_CHROMIUM=PASS`, `kube-cni-enforcement` →
+  `ARTEX_E2E_REAL_KUBE=PASS`, `sandbox-production` →
+  `ARTEX_E2E_REAL_CHROMIUM_SANDBOX=PASS` (emitidos pelos testes reais;
+  sem eles, um log qualquer com hash certo satisfazia CVG-06/07).
 - CVG-01 também verifica o repositório: HEAD == commit e árvore limpa.
 - Zero P0 abertos (risk acceptance nunca cobre P0) e zero P1 abertos;
   risk acceptances de P1 já fechados/aceites têm de ser válidas e não expiradas.
