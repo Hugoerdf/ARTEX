@@ -217,7 +217,7 @@ jobs:
       # Backup/restore fail-closed regressions (F4): manifest, archive member/link validation, DB preflight/rollback, dump filter.
       - run: bash scripts/test-backup.sh
       - run: bash scripts/test-restore.sh
-        - run: bash scripts/test-restore-fault-injection.sh
+      - run: bash scripts/test-restore-fault-injection.sh
       - run: bash scripts/test-extract-changelog-section.sh
       # start.sh is the Docker ENTRYPOINT and runs under dash there, as /bin/sh does here.
       - run: bash scripts/test-start-sh.sh
