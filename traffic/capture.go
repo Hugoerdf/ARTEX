@@ -46,6 +46,11 @@ const CaptureMarkerUser = "artex-capture"
 // own pinned leg; the password is the ticket of one PinUpstream call.
 const pinLegUser = "artex-pin"
 
+// upstreamLegUser is the Proxy-Authorization user the recording proxy sends
+// to the same leg when the global upstream proxy is HTTPS; the password is
+// the leg ticket made when the leg starts.
+const upstreamLegUser = "artex-upstream"
+
 // pinAcceptWait bounds how long PinUpstream waits for the recording proxy to
 // accept the connection it pins.
 const pinAcceptWait = 2 * time.Second
@@ -344,6 +349,7 @@ func (t *Traffic) PinUpstream(ctx context.Context, local net.Addr, dial PinDial)
 // pinLeg starts the loopback leg of PinUpstream once and returns its address.
 func (t *Traffic) pinLeg() (string, error) {
 	t.pinLegOnce.Do(func() {
+		t.upstreamLegTicket = rand.Text()
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.pinLegErr = err
@@ -365,20 +371,46 @@ func (t *Traffic) pinLeg() (string, error) {
 // servePinLeg is the pinned leg: a proxy only the recording proxy uses, with
 // the ticket of a pinned connection. It opens the target with that pin's dial
 // and nothing else: a CONNECT becomes a tunnel, a plain-HTTP request (the
-// recording proxy's separate client) is forwarded.
+// recording proxy's separate client) is forwarded. With the upstream leg
+// ticket it instead opens the target through the global HTTPS upstream
+// proxy, verified (upstreamProxyURL).
 func (t *Traffic) servePinLeg(w http.ResponseWriter, r *http.Request) {
 	var pin *upstreamPin
-	if user, ticket, ok := basicCredentials(r.Header.Get("Proxy-Authorization")); ok && user == pinLegUser {
-		if v, found := t.pinTickets.Load(ticket); found {
-			pin = v.(*upstreamPin)
+	upstream := false
+	if user, ticket, ok := basicCredentials(r.Header.Get("Proxy-Authorization")); ok {
+		switch user {
+		case pinLegUser:
+			if v, found := t.pinTickets.Load(ticket); found {
+				pin = v.(*upstreamPin)
+			}
+		case upstreamLegUser:
+			upstream = t.upstreamLegTicket != "" &&
+				subtle.ConstantTimeCompare([]byte(ticket), []byte(t.upstreamLegTicket)) == 1
 		}
 	}
-	if pin == nil {
+	if pin == nil && !upstream {
 		http.Error(w, "unknown upstream pin", http.StatusProxyAuthRequired)
 		return
 	}
-	dial := func(ctx context.Context, network, target string) (net.Conn, error) {
-		return pin.dial(ctx, network, target, t.openUpstream)
+	pinCtx := context.Background()
+	var dial DialFunc
+	if upstream {
+		// The snapshot this connection was routed for: if the global proxy
+		// was cleared or swapped since, refuse rather than dial directly or
+		// through a proxy nobody chose for this connection.
+		u := t.upstream.Load()
+		if u == nil || u.Scheme != "https" {
+			http.Error(w, "global egress proxy is not HTTPS", http.StatusForbidden)
+			return
+		}
+		dial = func(ctx context.Context, network, target string) (net.Conn, error) {
+			return t.openUpstreamVia(ctx, network, target, u)
+		}
+	} else {
+		pinCtx = pin.ctx
+		dial = func(ctx context.Context, network, target string) (net.Conn, error) {
+			return pin.dial(ctx, network, target, t.openUpstream)
+		}
 	}
 	if r.Method != http.MethodConnect {
 		pinForward(w, r, dial)
@@ -402,7 +434,7 @@ func (t *Traffic) servePinLeg(w http.ResponseWriter, r *http.Request) {
 	defer client.Close()
 	// A tunnel does not outlive its pin: the recording proxy's separate
 	// client would otherwise keep it in a pool no later pin can reuse.
-	defer context.AfterFunc(pin.ctx, func() {
+	defer context.AfterFunc(pinCtx, func() {
 		_ = client.Close()
 		_ = up.Close()
 	})()
@@ -453,13 +485,38 @@ func pinForward(w http.ResponseWriter, r *http.Request, dial DialFunc) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
+// upstreamProxyURL is what go-mitmproxy is told the upstream proxy is. An
+// HTTPS global proxy is never handed to it directly: it would dial that
+// proxy with SslInsecure (set for target certificates) and send it the
+// proxy credentials over the unverified connection. It is handed this
+// process's loopback leg instead, which dials the proxy itself with the
+// certificate verified (openUpstreamVia). HTTP and SOCKS5 proxies carry no
+// TLS to verify and are handed over as they are. A leg that cannot start
+// is an error, never a fall back to the unverified dial.
+func (t *Traffic) upstreamProxyURL() (*url.URL, error) {
+	u := t.upstream.Load()
+	if u == nil || u.Scheme != "https" {
+		return u, nil
+	}
+	legAddr, err := t.pinLeg()
+	if err != nil {
+		return nil, err
+	}
+	return &url.URL{Scheme: "http", User: url.UserPassword(upstreamLegUser, t.upstreamLegTicket), Host: legAddr}, nil
+}
+
 // openUpstream opens addr the way the recording proxy leaves this host:
 // through the global egress proxy when one is set (SetUpstreamProxy),
 // directly otherwise. A pinned connection's dial uses it for the address it
 // approved, so the pin changes who resolves and checks the target, not the
 // address the target sees.
 func (t *Traffic) openUpstream(ctx context.Context, network, addr string) (net.Conn, error) {
-	u := t.upstream.Load()
+	return t.openUpstreamVia(ctx, network, addr, t.upstream.Load())
+}
+
+// openUpstreamVia is openUpstream through the given global proxy (nil
+// dials directly).
+func (t *Traffic) openUpstreamVia(ctx context.Context, network, addr string, u *url.URL) (net.Conn, error) {
 	if u == nil {
 		var d net.Dialer
 		return d.DialContext(ctx, network, addr)
@@ -483,9 +540,11 @@ func (t *Traffic) openUpstream(ctx context.Context, network, addr string) (net.C
 	}
 	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
 	if u.Scheme == "https" {
-		// Unverified, as every other connection the recording proxy opens to
-		// this proxy (SslInsecure in Open).
-		tc := tls.Client(conn, &tls.Config{ServerName: u.Hostname(), InsecureSkipVerify: true})
+		// Verified, like the sandbox egress proxy verifies the same proxy
+		// (sandbox dialUpstream): the credentials below are only ever sent
+		// to a proxy whose certificate checks out for its host name.
+		// SslInsecure in Open is for target certificates, never this one.
+		tc := tls.Client(conn, &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12, RootCAs: t.upstreamRoots})
 		if err := tc.HandshakeContext(ctx); err != nil {
 			conn.Close()
 			return nil, errors.New("global egress proxy: TLS handshake failed")

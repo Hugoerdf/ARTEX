@@ -60,29 +60,40 @@ scripts/backup.sh --with-data --keep 30 # also archive the data/ bind mount
 scripts/backup.sh --with-data --quiesce # stop artex during capture (consistent DB+files)
 ```
 
-Every run writes `backups/artex-manifest-<ts>.txt` (format 2, creation time,
-quiesced or not, schema migration version, SHA-256 + size per artifact) and
-signs every preceding manifest byte with HMAC-SHA256. The dedicated
-authentication key comes from `ARTEX_BACKUP_HMAC_KEY`,
-`ARTEX_BACKUP_HMAC_KEY_FILE` (a mode-0600 file), or the same assignments in
-`.env` (32 bytes, hex or base64; generate with `openssl rand -hex 32`).
-Backup fails before dumping if no valid key is configured. Store a copy of
-the key separately from the backup set (for example in a password manager):
-without it, restore refuses the set. The archived `keys/secret.key` is
-deliberately not the authentication key, because a key carried inside the
-set cannot authenticate that set. Signing/verifying needs `python3`.
-Artifacts are mode 0600 and contain the secret key plus a full dump: treat
-the backup directory as secret material and protect it at rest accordingly
-(encrypted volume or equivalent); no key material is ever written to logs.
+Every artifact is encrypted at rest (AES-256-CTR + HMAC-SHA256
+encrypt-then-MAC, `.enc` suffix) under a dedicated encryption key from
+`ARTEX_BACKUP_ENCRYPTION_KEY`, `ARTEX_BACKUP_ENCRYPTION_KEY_FILE` (a
+mode-0600 file), or the same assignments in `.env`, so a stolen backup set
+carries neither `keys/` nor the dump in clear. Every run also writes
+`backups/artex-manifest-<ts>.txt` (format 3, creation time, quiesced or
+not, schema migration version, SHA-256 + size per encrypted artifact) and
+signs every preceding manifest byte with HMAC-SHA256 under a second
+dedicated key from `ARTEX_BACKUP_HMAC_KEY`,
+`ARTEX_BACKUP_HMAC_KEY_FILE`, or the same assignments in `.env` (both keys
+32 bytes, hex or base64; generate each with `openssl rand -hex 32`; they
+must differ). Backup fails before dumping if either key is missing,
+invalid, or identical to the other. Store copies of both keys separately
+from the backup set (for example in a password manager): without the HMAC
+key restore refuses the set, and without the encryption key the set cannot
+be decrypted at all -- losing it makes every backup under it
+irrecoverable. The archived `keys/secret.key` is deliberately neither key,
+because a key carried inside the set cannot protect that set.
+Signing/encryption/decryption need `python3` and `openssl`. Artifacts are
+mode 0600; still treat the backup directory as secret material; no key
+material is ever written to logs.
 
 Restore verifies the manifest HMAC before trusting any manifest line or
-touching anything, then fails closed on tampered, missing, corrupt or
-loose-permission artifacts. Replacing an artifact and recomputing its hash
-in the manifest, editing manifest metadata, stripping the signature, or
-downgrading to unsigned format 1 all fail verification. Pre-HMAC format 1
-manifests are refused unless the operator explicitly passes
-`--allow-unsigned-legacy-manifest` (a migration escape hatch; unsigned
-hashes detect corruption, not tampering). Format 2 never bypasses the HMAC:
+touching anything, decrypts format 3 artifacts into a private temp dir
+(authentication tag verified before any plaintext is produced), then fails
+closed on tampered, missing, corrupt or loose-permission artifacts.
+Replacing an artifact and recomputing its hash in the manifest, editing
+manifest metadata, stripping the signature, tampering with ciphertext, or
+using the wrong/missing encryption key all fail verification. Plaintext
+legacy sets (signed format 2, unsigned format 1) are refused as a
+downgrade unless the operator explicitly passes
+`--allow-plaintext-legacy-backup` (plus `--allow-unsigned-legacy-manifest`
+for format 1) as a migration escape hatch; signed formats never bypass
+the HMAC:
 
 ```bash
 scripts/restore.sh --manifest backups/artex-manifest-<ts>.txt --verify-only
@@ -107,7 +118,17 @@ database preflight checks (Compose present, Postgres reachable,
 permissions, emptiness) and full staging extraction/validation run before
 any file is modified; if the load then fails, the file trees are rolled
 back to their pre-restore state, so files and database never end up
-silently mismatched. Client/server version skew is tolerated for the header lines
+silently mismatched. Abrupt death mid-restore (SIGKILL, crash, power loss)
+is covered by a journal: before swapping any tree, restore writes and
+fsyncs `<target>/.restore-journal-<ts>` recording the pre-restore state,
+and the next restore into the same target recovers first — file trees
+roll back to the pre-restore install (interrupted trees preserved as
+`*.failed-restore-<ts>`), unless the database load provably committed
+(the target was empty at preflight and is non-empty at recovery), in
+which case the new install stays whole. `scripts/restore.sh
+--recover-only --target-dir DIR` runs only that recovery. If recovery
+cannot prove which side committed, it refuses and leaves the journal in
+place rather than guessing. Client/server version skew is tolerated for the header lines
 only newer `pg_dump` emits (`SET transaction_timeout`, `\restrict` /
 `\unrestrict`): restore filters exactly those from the load stream so an
 older server (e.g. PostgreSQL 16) accepts a dump taken with a newer client,
@@ -117,24 +138,25 @@ client and server major versions when you can; the filter is a safety net,
 not a version-downgrade path. An existing `keys/` or `data/` is never replaced without
 `--force`, and then only moved aside to `<name>.pre-restore-<ts>`. Restore
 `keys/` before starting ARTEX against the restored dump: startup key-checks
-every sealed column and refuses a wrong or missing key. Manual equivalent:
+every sealed column and refuses a wrong or missing key. Manual equivalent (emergency only; bypasses manifest verification):
 
 ```bash
-gunzip -c backups/artex-db-<ts>.sql.gz | docker compose exec -T postgres \
-  sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+python3 scripts/backup-manifest-hmac.py decrypt \
+    --in backups/artex-db-<ts>.sql.gz.enc --out - | gunzip -c | \
+  docker compose exec -T postgres \
+    sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 ```
 
 Back up the key directory as well: without it, JWTs cannot be verified and sealed
 secrets cannot be decrypted. Keep it outside the database backup but under the same
 access controls.
 
-Known pending hardening (tracked, not yet implemented): the backup set
-itself is not encrypted at rest (mode 0600 plus the
-encrypted-volume requirement above; `0600` is not encryption). `--quiesce`
+Known pending hardening (tracked, not yet implemented): `--quiesce`
 stops the `artex` service, but proof that every writer (workers, MCP
 components with independent lifecycles) has stopped is still owed before
 calling a quiesced backup fully consistent. The shell regression tests
-(`scripts/test-backup.sh`, `scripts/test-restore.sh`) and ShellCheck over
+(`scripts/test-backup.sh`, `scripts/test-restore.sh`,
+`scripts/test-restore-fault-injection.sh`) and ShellCheck over
 `scripts/restore.sh` are prepared for the CI `shell` job; until that
 workflow change lands they run locally only. The dump-stream filter is
 `scripts/filter-dump-stream.awk` (restore.sh requires the full `scripts/`
@@ -227,9 +249,11 @@ releases remain a separate operator decision.
 
 ### Install
 1. `cp .env.example .env`, fill `POSTGRES_PASSWORD`,
-   `ARTEX_RUNNER_TOKEN` and `ARTEX_BACKUP_HMAC_KEY`
-   (`openssl rand -hex 32` each), `chmod 600 .env`, and store the backup
-   HMAC key separately from future backup sets.
+   `ARTEX_RUNNER_TOKEN`, `ARTEX_BACKUP_HMAC_KEY` and
+   `ARTEX_BACKUP_ENCRYPTION_KEY` (`openssl rand -hex 32` each, all
+   different), `chmod 600 .env`, and store both backup keys separately
+   from future backup sets (losing the encryption key makes backups
+   irrecoverable).
 2. `scripts/ops-preflight.sh` — fail-closed: secret presence (values never
    printed), env/key permissions, sandbox required, disk headroom,
    Docker/Compose/buildx/engine, latest backup manifest verification.

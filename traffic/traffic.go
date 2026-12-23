@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -296,10 +297,21 @@ type Traffic struct {
 	// captureToken authenticates the capture marker of a sandbox egress
 	// proxy (CaptureToken).
 	captureToken string
-	// The loopback leg of PinUpstream, started on first use.
-	pinLegOnce sync.Once
-	pinLegAddr string
-	pinLegErr  error
+	// The loopback leg of PinUpstream, started on first use. The same leg
+	// carries the global HTTPS upstream proxy (capture.go): go-mitmproxy
+	// would dial it with SslInsecure, which exists for target certificates,
+	// so the leg dials it instead, with the certificate verified.
+	// upstreamLegTicket authenticates the recording proxy to that leg.
+	pinLegOnce        sync.Once
+	pinLegAddr        string
+	pinLegErr         error
+	upstreamLegTicket string
+	// upstreamRoots, when set, is the root pool the global HTTPS upstream
+	// proxy's certificate is verified against; nil uses the system roots.
+	// Tests set it to trust their proxy's certificate. There is no
+	// unverified mode: a proxy with a private CA needs that CA in the
+	// system roots (or here), never a skipped check before credentials.
+	upstreamRoots *x509.CertPool
 	// rewriteRules is the compiled snapshot of the rewrite rules, replaced as a
 	// whole by SetRewriteRules and applied by the sink (rewrite_flow.go).
 	rewriteRules atomic.Pointer[rewrite.Set]
@@ -383,7 +395,13 @@ func Open(dir, addr string) (*Traffic, error) {
 		return nil, fmt.Errorf("load the MITM CA: %w", err)
 	}
 	p, err := mproxy.NewProxy(&mproxy.Options{
-		Addr:        addr,
+		Addr: addr,
+		// Target certificates only: a recording proxy must still record a
+		// target with an invalid certificate. The global upstream proxy is
+		// not a target — when it is HTTPS it is dialled by this process's
+		// leg with verification (upstreamProxyURL, capture.go), because
+		// go-mitmproxy would apply this same flag to it and then send it
+		// the proxy credentials over the unverified connection.
 		SslInsecure: true,
 		NewCaFunc:   func() (cert.CA, error) { return ca, nil },
 	})
@@ -426,7 +444,7 @@ func Open(dir, addr string) (*Traffic, error) {
 		if route.leg != nil {
 			return route.leg, nil
 		}
-		return t.upstream.Load(), nil
+		return t.upstreamProxyURL()
 	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled

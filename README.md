@@ -954,15 +954,21 @@ If the dump contains encrypted secrets but neither `keys/secret.key` nor
 successful, unrestorable backup. With `ARTEX_SECRET_KEY` set, back that value
 up separately; the script never writes it into the archive.
 
-Each backup manifest (format 2) is HMAC-SHA256-signed with a dedicated key
-from `ARTEX_BACKUP_HMAC_KEY`, `ARTEX_BACKUP_HMAC_KEY_FILE`, or the same
-assignments in `.env` (32 bytes, hex or base64; `openssl rand -hex 32`).
-Backup fails before dumping without a valid key, and `scripts/restore.sh`
-verifies the signature before trusting the manifest, so replacing an
-artifact and recomputing its manifest hash is refused. Store a copy of the
-HMAC key separately from the backup set; without it, signed backups cannot
-be restored. Pre-HMAC format 1 manifests need the explicit
-`--allow-unsigned-legacy-manifest` restore flag.
+Every backup artifact is encrypted at rest (`.enc`) under a dedicated
+encryption key from `ARTEX_BACKUP_ENCRYPTION_KEY`,
+`ARTEX_BACKUP_ENCRYPTION_KEY_FILE`, or the same assignments in `.env`, and
+each backup manifest (format 3) is HMAC-SHA256-signed with a second
+dedicated key from `ARTEX_BACKUP_HMAC_KEY`, `ARTEX_BACKUP_HMAC_KEY_FILE`,
+or the same assignments in `.env` (both keys 32 bytes, hex or base64;
+`openssl rand -hex 32` each; they must differ). Backup fails before
+dumping without both valid keys, and `scripts/restore.sh` verifies the
+signature and decrypts before trusting the set, so replacing an artifact
+and recomputing its manifest hash is refused. Store copies of both keys
+separately from the backup set; without the HMAC key signed backups cannot
+be restored, and losing the encryption key makes backups irrecoverable.
+Plaintext legacy sets need the explicit `--allow-plaintext-legacy-backup`
+restore flag (plus `--allow-unsigned-legacy-manifest` for pre-HMAC
+format 1).
 
 > **With `docker-compose.desktop.yml` (named volumes):** `--with-data` archives the host `./data`
 > directory, not the Docker-managed `data` volume. Back up the named volume directly via
@@ -973,11 +979,16 @@ be restored. Pre-HMAC format 1 manifests need the explicit
 > `docker compose -f docker-compose.yml -f docker-compose.desktop.yml config --volumes` and
 > `docker volume ls`; back up the project's `keys` volume the same way).
 
-With the `postgres` service running and the target database empty, restore the dump:
+With the `postgres` service running and the target database empty, restore
+with `scripts/restore.sh --manifest backups/artex-manifest-<timestamp>.txt
+--restore-db` (verifies and decrypts the set first). Manual equivalent,
+emergency only:
 
 ```bash
-gunzip -c backups/artex-db-<timestamp>.sql.gz | docker compose exec -T postgres \
-  sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+python3 scripts/backup-manifest-hmac.py decrypt \
+    --in backups/artex-db-<timestamp>.sql.gz.enc --out - | gunzip -c | \
+  docker compose exec -T postgres \
+    sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 ```
 
 Stored secrets (LLM API keys, proxies and gateway custom headers, MCP env, task credentials, notification channel config,
