@@ -203,7 +203,7 @@ recover_journal() { # $1=journal file
     case "${new_tree[$name]:-}" in 0|1) ;; *) fail "restore journal $journal lacks new_$name; inspect manually, journal left in place" ;; esac
   done
   if [ "$phase" = committed ]; then
-    rm -rf "$TARGET_DIR/$stage"
+    rm -rf "${TARGET_DIR:?}/${stage:?}"
     rm -f "$journal"
     fsync_path "$TARGET_DIR"
     echo "recovered interrupted restore $ts: it had committed; new install kept"
@@ -214,7 +214,7 @@ recover_journal() { # $1=journal file
       fail "interrupted restore $ts may have committed its database load, but the database cannot be inspected; refusing to guess. Journal left in place at $journal"
     fi
     if [ "$DB_OBJECTS" -gt 0 ]; then
-      rm -rf "$TARGET_DIR/$stage"
+      rm -rf "${TARGET_DIR:?}/${stage:?}"
       rm -f "$journal"
       fsync_path "$TARGET_DIR"
       echo "recovered interrupted restore $ts: database load had committed; new install kept"
@@ -245,7 +245,7 @@ recover_journal() { # $1=journal file
       fi
     fi
   done
-  rm -rf "$TARGET_DIR/$stage"
+  rm -rf "${TARGET_DIR:?}/${stage:?}"
   rm -f "$journal"
   fsync_path "$TARGET_DIR"
   echo "recovered interrupted restore $ts: pre-restore install restored, interrupted trees preserved as *.failed-restore-$ts"
@@ -416,7 +416,8 @@ if [ "$FORMAT" = 3 ]; then
   chmod 700 "$DECRYPT_DIR"
   trap 'rm -rf "$DECRYPT_DIR"' EXIT
   decrypt_one() { # $1=encrypted path; prints decrypted path
-    local plain="$DECRYPT_DIR/$(basename "${1%.enc}")"
+    local plain
+    plain="$DECRYPT_DIR/$(basename "${1%.enc}")"
     python3 "$HMAC_HELPER" decrypt --in "$1" --out "$plain" "${ENC_ARGS[@]}" || return 1
     printf '%s' "$plain"
   }
