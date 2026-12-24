@@ -44,6 +44,9 @@ type APIKeyAdvisor struct {
 }
 
 func (a APIKeyAdvisor) Review(ctx context.Context, req ReviewRequest) (ReviewResponse, error) {
+	// Defence in depth: redact here too, not only in Chain, so a direct
+	// caller can never send credentials. Redaction is idempotent.
+	req = RedactRequest(req)
 	if a.Endpoint == "" {
 		return ReviewResponse{}, fmt.Errorf("advisor: api endpoint not configured")
 	}
@@ -51,7 +54,7 @@ func (a APIKeyAdvisor) Review(ctx context.Context, req ReviewRequest) (ReviewRes
 	// http is only acceptable to a loopback bridge on this machine.
 	if u, err := url.Parse(a.Endpoint); err != nil || u.Host == "" ||
 		(u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname()))) {
-		return ReviewResponse{}, fmt.Errorf("advisor: endpoint must be https (http only to loopback): %q", a.Endpoint)
+		return ReviewResponse{}, fmt.Errorf("advisor: endpoint must be https (http only to loopback): %q", redactText(a.Endpoint))
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -71,9 +74,17 @@ func (a APIKeyAdvisor) Review(ctx context.Context, req ReviewRequest) (ReviewRes
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second}
 	}
-	httpResp, err := client.Do(httpReq)
+	// Never follow redirects: a 3xx could re-send the plan body (and,
+	// for a same-host hop, the bearer key) to plain http or another
+	// host. The 3xx surfaces as a non-200 status below instead.
+	noRedirect := *client
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	httpResp, err := noRedirect.Do(httpReq)
 	if err != nil {
-		return ReviewResponse{}, fmt.Errorf("advisor: api call: %w", err)
+		// url.Error echoes the full endpoint, userinfo included.
+		return ReviewResponse{}, fmt.Errorf("advisor: api call: %s", redactText(err.Error()))
 	}
 	defer httpResp.Body.Close()
 	if httpResp.StatusCode != http.StatusOK {
@@ -106,7 +117,7 @@ func (a LinkAdvisor) Review(ctx context.Context, req ReviewRequest) (ReviewRespo
 	if a.Channel == nil {
 		return ReviewResponse{}, fmt.Errorf("advisor: link channel not configured")
 	}
-	link, err := a.Channel.Publish(ctx, req)
+	link, err := a.Channel.Publish(ctx, RedactRequest(req))
 	if err != nil {
 		return ReviewResponse{}, fmt.Errorf("advisor: publish link request: %w", err)
 	}
@@ -141,7 +152,7 @@ func (c FileLinkChannel) Publish(ctx context.Context, req ReviewRequest) (string
 	if err := os.MkdirAll(c.Dir, 0o700); err != nil {
 		return "", err
 	}
-	body, err := json.MarshalIndent(req, "", "  ")
+	body, err := json.MarshalIndent(RedactRequest(req), "", "  ")
 	if err != nil {
 		return "", err
 	}

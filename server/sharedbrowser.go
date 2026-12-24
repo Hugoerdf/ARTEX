@@ -396,7 +396,7 @@ func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string, noSandbox bool) [
 // Ensure starts the browser for the given isolated profile scope (task or
 // session), or restarts it when the scope, proxy, or capture CA pin changed.
 func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, holder string) error {
-	return b.ensure(ctx, scope, proxy, caCertPath, holder, "", nil, nil)
+	return b.ensure(ctx, scope, proxy, caCertPath, holder, "", nil, nil, nil)
 }
 
 // EnsureWithNetGuard is Ensure plus a per-request egress guard enforced in
@@ -410,11 +410,11 @@ func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, ho
 // loopback guard proxy started here. wsPatterns are still armed per session
 // as defence in depth. A changed guard identity restarts the browser so no
 // session keeps the old policy.
-func (b *sharedBrowser) EnsureWithNetGuard(ctx context.Context, scope, proxy, caCertPath, holder, guardID string, guard func(context.Context, string) error, wsPatterns []wsBlockPattern) error {
-	return b.ensure(ctx, scope, proxy, caCertPath, holder, guardID, guard, wsPatterns)
+func (b *sharedBrowser) EnsureWithNetGuard(ctx context.Context, scope, proxy, caCertPath, holder, guardID string, guard func(context.Context, string) error, guardDial guardDialFunc, wsPatterns []wsBlockPattern) error {
+	return b.ensure(ctx, scope, proxy, caCertPath, holder, guardID, guard, guardDial, wsPatterns)
 }
 
-func (b *sharedBrowser) ensure(ctx context.Context, scope, proxy, caCertPath, holder, guardID string, guard func(context.Context, string) error, wsPatterns []wsBlockPattern) error {
+func (b *sharedBrowser) ensure(ctx context.Context, scope, proxy, caCertPath, holder, guardID string, guard func(context.Context, string) error, guardDial guardDialFunc, wsPatterns []wsBlockPattern) error {
 	scope = sanitizeProfileScope(scope)
 	var caSPKI string
 	if proxy != "" && caCertPath != "" {
@@ -458,7 +458,7 @@ func (b *sharedBrowser) ensure(ctx context.Context, scope, proxy, caCertPath, ho
 	var gp *guardProxy
 	if guard != nil && proxy == "" {
 		var err error
-		gp, effectiveProxy, err = startGuardProxy(guard)
+		gp, effectiveProxy, err = startGuardProxyDial(guard, guardDial)
 		if err != nil {
 			return err
 		}
