@@ -81,7 +81,11 @@ try { new WebSocket("%s/ws"); } catch (e) {}
 	defer b.Stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	if err := b.EnsureWithNetGuard(ctx, "e2e-guard", "", "", "e2e", "e2e-guard-1", guard); err != nil {
+	// WebSocket handshakes are blocked in the network stack with an
+	// exception for exactly the allowed origin's host:port.
+	allowedHost := strings.TrimPrefix(allowed.URL, "http://")
+	wsPatterns := websocketBlockPatterns([]string{allowedHost}, nil)
+	if err := b.EnsureWithNetGuard(ctx, "e2e-guard", "", "", "e2e", "e2e-guard-1", guard, wsPatterns); err != nil {
 		t.Fatalf("start shared browser: %v", err)
 	}
 

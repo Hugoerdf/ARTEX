@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 
@@ -266,12 +267,12 @@ func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPSer
 			logSharedBrowserFallback(err)
 			return m, false, nil
 		}
-		guard, guardID, err := browserNetGuard(ctx)
+		guard, guardID, wsPatterns, err := browserNetGuard(ctx)
 		if err != nil {
 			logSharedBrowserFallback(err)
 			return m, false, nil
 		}
-		if err := b.EnsureWithNetGuard(ctx, scope, proxy, caCertPath, holder, guardID, guard); err != nil {
+		if err := b.EnsureWithNetGuard(ctx, scope, proxy, caCertPath, holder, guardID, guard, wsPatterns); err != nil {
 			logSharedBrowserFallback(err)
 			return m, false, nil
 		}
@@ -311,10 +312,18 @@ func requireBrowserEgress(proxy string) error {
 // sandbox run info. Scope and deny rules are re-read on every request via
 // the run info callbacks, so operator approvals/revocations apply to
 // redirects and subresources mid-navigation, not only to the first URL.
-func browserNetGuard(ctx context.Context) (func(context.Context, string) error, string, error) {
+//
+// It also returns the WebSocket block patterns for the scope snapshot at
+// browser start: Chromium never pauses a handshake in Fetch, so handshakes
+// are blocked in the network stack with in-scope exceptions. Unlike the
+// Fetch guard these patterns do not refresh mid-run — a newly approved
+// domain's handshakes stay blocked until restart (fail-closed), and a
+// revoked domain's exception lasts until restart, contained in production
+// by the mandatory egress proxy every handshake traverses.
+func browserNetGuard(ctx context.Context) (func(context.Context, string) error, string, []wsBlockPattern, error) {
 	info, ok := agent.SandboxRunInfoFromContext(ctx)
 	if !ok {
-		return nil, "", errors.New("sandbox-required browser has no task sandbox context")
+		return nil, "", nil, errors.New("sandbox-required browser has no task sandbox context")
 	}
 	guard := func(cctx context.Context, rawURL string) error {
 		fresh, err := agent.CurrentSandboxRunInfo(agent.WithSandboxRunInfo(cctx, info))
@@ -330,5 +339,56 @@ func browserNetGuard(ctx context.Context) (func(context.Context, string) error, 
 		}
 		return policy.CheckURL(cctx, rawURL)
 	}
-	return guard, "task-" + info.TaskID, nil
+	return guard, "task-" + info.TaskID, scopeWebSocketPatterns(info), nil
+}
+
+// scopeWebSocketPatterns expresses the task scope as ordered WebSocket
+// block patterns: deny hosts first, in-scope exceptions, catch-all last.
+// Scope domains allow the domain and its subdomains; scope CIDRs allow only
+// exact-host prefixes (/32, /128) — a wider prefix cannot be enumerated as
+// URL patterns, so handshakes to it stay blocked (fail-closed). A
+// fuzzy_domain deny cannot be expressed either; while one is present all
+// allow exceptions are dropped rather than risk one overlapping the deny.
+func scopeWebSocketPatterns(info agent.SandboxRunInfo) []wsBlockPattern {
+	var allow, deny []string
+	fuzzyDeny := false
+	for _, r := range info.DenyRules {
+		pat := strings.ToLower(strings.TrimSpace(r.Pattern))
+		switch r.Kind {
+		case "exact_domain", "exact_ip":
+			deny = append(deny, pat)
+		case "domain_suffix":
+			pat = strings.TrimPrefix(strings.TrimPrefix(pat, "*."), ".")
+			deny = append(deny, pat, "*."+pat)
+		case "fuzzy_domain":
+			fuzzyDeny = true
+		}
+	}
+	if !fuzzyDeny {
+		for _, d := range info.ScopeDomains {
+			d = strings.ToLower(strings.TrimSpace(d))
+			d = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(d, "*."), "."), ".")
+			if d != "" {
+				allow = append(allow, d, "*."+d)
+			}
+		}
+		for _, raw := range info.ScopeCIDRs {
+			raw = strings.TrimSpace(raw)
+			if pfx, err := netip.ParsePrefix(raw); err == nil {
+				if pfx.Bits() == pfx.Addr().BitLen() {
+					allow = append(allow, bracketIP(pfx.Addr()))
+				}
+			} else if addr, err := netip.ParseAddr(raw); err == nil {
+				allow = append(allow, bracketIP(addr.Unmap()))
+			}
+		}
+	}
+	return websocketBlockPatterns(allow, deny)
+}
+
+func bracketIP(addr netip.Addr) string {
+	if addr.Is6() {
+		return "[" + addr.String() + "]"
+	}
+	return addr.String()
 }
