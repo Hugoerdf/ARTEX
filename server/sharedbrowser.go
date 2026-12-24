@@ -153,10 +153,12 @@ type sharedBrowser struct {
 	conn         *cdpConn
 	cdpProxy     *cdpProxy
 	profileScope string // isolated per-task / per-session scope
-	proxy        string
+	proxy        string // effective --proxy-server (external egress proxy or internal guard proxy)
+	proxyReq     string // proxy the caller asked for; "" with a guard means the internal guard proxy
+	guardProxy   *guardProxy
 	netGuard     func(context.Context, string) error // per-request egress check (Fetch interception), nil outside sandbox-required runs
 	guardID      string
-	wsPatterns   []wsBlockPattern // Network.setBlockedURLs patterns for WebSocket handshakes (Fetch never sees them)
+	wsPatterns   []wsBlockPattern // Network.setBlockedURLs patterns, defence in depth only: Chromium does not consult them for WebSocket handshakes (the guard proxy enforces those)
 	caSPKI       string           // SHA-256 base64 SPKI pin of ARTEX's recording CA
 	lastErr      string
 
@@ -401,10 +403,13 @@ func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, ho
 // the network path: CDP Fetch interception checks every request the page
 // makes (navigation, redirect hop, subresource) before it leaves, not only
 // the URL in the tool argument. Chromium never surfaces a WebSocket
-// handshake as Fetch.requestPaused, so handshakes are covered separately by
-// wsPatterns (Network.setBlockedURLs, armed per session in session()); a nil
-// wsPatterns blocks every ws/wss handshake while the guard is on. A changed
-// guard identity restarts the browser so no session keeps the old policy.
+// handshake as Fetch.requestPaused and does not consult
+// Network.setBlockedURLs for it either, so handshakes are enforced by
+// routing the browser through a proxy the guard decides on: the external
+// egress proxy when one is given (production), otherwise an internal
+// loopback guard proxy started here. wsPatterns are still armed per session
+// as defence in depth. A changed guard identity restarts the browser so no
+// session keeps the old policy.
 func (b *sharedBrowser) EnsureWithNetGuard(ctx context.Context, scope, proxy, caCertPath, holder, guardID string, guard func(context.Context, string) error, wsPatterns []wsBlockPattern) error {
 	return b.ensure(ctx, scope, proxy, caCertPath, holder, guardID, guard, wsPatterns)
 }
@@ -427,7 +432,7 @@ func (b *sharedBrowser) ensure(ctx context.Context, scope, proxy, caCertPath, ho
 	b.mu.Lock()
 	now := b.now()
 	running := b.conn != nil
-	same := b.profileScope == scope && b.proxy == proxy && b.caSPKI == caSPKI && b.guardID == guardID
+	same := b.profileScope == scope && b.proxyReq == proxy && b.caSPKI == caSPKI && b.guardID == guardID
 	busyOther := running && !same && (b.operatorActiveLocked(now) || (b.lease.holder != "" && b.lease.holder != holder && b.lease.activeLocked(now)))
 	otherLabel := b.lease.label
 	oldScope := b.profileScope
@@ -445,10 +450,32 @@ func (b *sharedBrowser) ensure(ctx context.Context, scope, proxy, caCertPath, ho
 		log.Printf("[browser] profile/proxy changed (%s -> %s); restarting shared browser", oldScope, scope)
 		b.stopLocked()
 	}
+	// A guarded browser must traverse a proxy the guard decides on, or
+	// WebSocket handshakes (invisible to Fetch and to setBlockedURLs)
+	// leave unguarded. With no external egress proxy, start the internal
+	// loopback guard proxy; fail closed if it cannot listen.
+	effectiveProxy := proxy
+	var gp *guardProxy
+	if guard != nil && proxy == "" {
+		var err error
+		gp, effectiveProxy, err = startGuardProxy(guard)
+		if err != nil {
+			return err
+		}
+	}
 	b.mu.Lock()
 	b.netGuard, b.guardID, b.wsPatterns = guard, guardID, wsPatterns
+	b.proxyReq, b.guardProxy = proxy, gp
 	b.mu.Unlock()
-	err := b.launch(ctx, scope, proxy, caSPKI)
+	err := b.launch(ctx, scope, effectiveProxy, caSPKI)
+	if err != nil && gp != nil {
+		gp.Close()
+		b.mu.Lock()
+		if b.guardProxy == gp {
+			b.guardProxy = nil
+		}
+		b.mu.Unlock()
+	}
 	b.mu.Lock()
 	if err != nil {
 		b.lastErr = err.Error()
@@ -587,10 +614,12 @@ func (b *sharedBrowser) watch(cmd *exec.Cmd, conn *cdpConn, exited <-chan struct
 	}
 	b.mu.Lock()
 	var proxyToClose *cdpProxy
+	var guardProxyToClose *guardProxy
 	if b.conn == conn {
 		b.conn, b.cmd, b.exited = nil, nil, nil
 		b.netGuard, b.guardID, b.wsPatterns = nil, "", nil
 		proxyToClose, b.cdpProxy = b.cdpProxy, nil
+		guardProxyToClose, b.guardProxy = b.guardProxy, nil
 		b.pages = map[string]*sbPage{}
 		b.sessions = map[string]string{}
 		b.captcha = map[string]sbCaptcha{}
@@ -605,16 +634,22 @@ func (b *sharedBrowser) watch(cmd *exec.Cmd, conn *cdpConn, exited <-chan struct
 	if proxyToClose != nil {
 		proxyToClose.Close()
 	}
+	if guardProxyToClose != nil {
+		guardProxyToClose.Close()
+	}
 	b.broadcastStatus()
 }
 
 func (b *sharedBrowser) stopLocked() {
 	b.mu.Lock()
-	conn, cmd, exited, prx := b.conn, b.cmd, b.exited, b.cdpProxy
-	b.conn, b.cmd, b.exited, b.cdpProxy = nil, nil, nil, nil
+	conn, cmd, exited, prx, gp := b.conn, b.cmd, b.exited, b.cdpProxy, b.guardProxy
+	b.conn, b.cmd, b.exited, b.cdpProxy, b.guardProxy = nil, nil, nil, nil, nil
 	b.mu.Unlock()
 	if prx != nil {
 		prx.Close()
+	}
+	if gp != nil {
+		gp.Close()
 	}
 	if conn != nil {
 		_, _ = conn.Call(context.Background(), "", "Browser.close", nil)
@@ -847,9 +882,10 @@ func (b *sharedBrowser) session(ctx context.Context, targetID string) (string, *
 		}); err != nil {
 			return "", nil, fmt.Errorf("arm egress guard on tab: %w", err)
 		}
-		// WebSocket handshakes never reach Fetch.requestPaused in Chromium,
-		// so block them in the network stack instead. Fail-closed: if
-		// neither form of setBlockedURLs arms, the session is refused.
+		// WebSocket handshakes never reach Fetch.requestPaused in Chromium
+		// and setBlockedURLs is not consulted for them; the guard proxy in
+		// the browser's network path enforces handshakes. These patterns
+		// stay armed as defence in depth, fail-closed if they cannot arm.
 		if err := armWebSocketBlock(ctx, conn, r.SessionID, wsPatterns); err != nil {
 			return "", nil, fmt.Errorf("arm websocket guard on tab: %w", err)
 		}
@@ -1566,7 +1602,9 @@ type wsBlockPattern struct {
 // websocketBlockPatterns builds the ordered setBlockedURLs list for the
 // guard: deny hosts first (block), then in-scope allow exceptions, then a
 // ws/wss catch-all block. Entries are host, host:port or *.domain. With no
-// allow entries every handshake is blocked — the fail-closed default.
+// allow entries every handshake matches the block — the fail-closed
+// default. Note Chromium does not consult these patterns for handshakes;
+// they are defence in depth behind the guard proxy, not the enforcement.
 func websocketBlockPatterns(allow, deny []string) []wsBlockPattern {
 	var out []wsBlockPattern
 	add := func(hosts []string, block bool) {
@@ -1592,7 +1630,8 @@ func websocketBlockPatterns(allow, deny []string) []wsBlockPattern {
 	return out
 }
 
-// armWebSocketBlock installs the WebSocket handshake block on one session.
+// armWebSocketBlock installs the setBlockedURLs patterns on one session
+// (defence in depth; handshake enforcement is the guard proxy's).
 // Newer Chromium takes ordered urlPatterns (allow exceptions possible);
 // older builds only take the deprecated urls list, which cannot express
 // exceptions, so the fallback blocks every handshake. Either failure is
@@ -1613,7 +1652,7 @@ func armWebSocketBlock(ctx context.Context, conn *cdpConn, sessionID string, pat
 	}); ferr != nil {
 		return fmt.Errorf("Network.setBlockedURLs: %v (legacy fallback: %w)", err, ferr)
 	} else {
-		log.Printf("[browser] websocket guard: ordered patterns unsupported (%v); blocking all ws/wss handshakes on this Chromium", err)
+		log.Printf("[browser] websocket guard: ordered patterns unsupported (%v); legacy block-all patterns on this Chromium", err)
 		return nil
 	}
 }

@@ -26,9 +26,9 @@ import (
 //
 // Known limitation, deliberately not asserted here: requests issued from a
 // service worker or dedicated worker target are not covered by the page
-// Fetch interception. In production that path is contained by the mandatory
-// egress proxy plus QUIC/WebRTC being disabled; this test runs without a
-// proxy to isolate the guard itself.
+// Fetch interception. That path is contained by the proxy every request
+// traverses (mandatory egress proxy in production, internal guard proxy
+// here) plus QUIC/WebRTC being disabled.
 func TestSharedBrowserE2ENetGuard(t *testing.T) {
 	if os.Getenv("ARTEX_BROWSER_E2E") != "1" {
 		t.Skip("set ARTEX_BROWSER_E2E=1 to run the real-Chromium egress guard test")
@@ -81,8 +81,11 @@ try { new WebSocket("%s/ws"); } catch (e) {}
 	defer b.Stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	// WebSocket handshakes are blocked in the network stack with an
-	// exception for exactly the allowed origin's host:port.
+	// No external proxy is passed: EnsureWithNetGuard must start its
+	// internal guard proxy so the WebSocket handshake — invisible to
+	// Fetch interception and to Network.setBlockedURLs — is decided by
+	// the guard before it can reach the refused origin. The patterns
+	// carry an exception for exactly the allowed origin's host:port.
 	allowedHost := strings.TrimPrefix(allowed.URL, "http://")
 	wsPatterns := websocketBlockPatterns([]string{allowedHost}, nil)
 	if err := b.EnsureWithNetGuard(ctx, "e2e-guard", "", "", "e2e", "e2e-guard-1", guard, wsPatterns); err != nil {

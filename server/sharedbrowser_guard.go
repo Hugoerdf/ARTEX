@@ -314,12 +314,10 @@ func requireBrowserEgress(proxy string) error {
 // redirects and subresources mid-navigation, not only to the first URL.
 //
 // It also returns the WebSocket block patterns for the scope snapshot at
-// browser start: Chromium never pauses a handshake in Fetch, so handshakes
-// are blocked in the network stack with in-scope exceptions. Unlike the
-// Fetch guard these patterns do not refresh mid-run — a newly approved
-// domain's handshakes stay blocked until restart (fail-closed), and a
-// revoked domain's exception lasts until restart, contained in production
-// by the mandatory egress proxy every handshake traverses.
+// browser start, armed as defence in depth. Handshake enforcement is the
+// egress proxy every handshake traverses (mandatory in production, the
+// internal guard proxy otherwise), which re-reads scope per request like
+// the Fetch guard; the patterns alone do not refresh mid-run.
 func browserNetGuard(ctx context.Context) (func(context.Context, string) error, string, []wsBlockPattern, error) {
 	info, ok := agent.SandboxRunInfoFromContext(ctx)
 	if !ok {
