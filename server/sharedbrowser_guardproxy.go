@@ -8,7 +8,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,26 +31,76 @@ import (
 //
 // The listener is loopback-only and forwards only destinations the guard
 // approves, so another local process using it gains nothing beyond the
-// guard's own policy. It does not pin DNS answers: the guard resolves, then
-// the dial resolves again (same TOCTOU the browser-direct path had; the
-// production egress proxy is the pinning layer).
+// guard's own policy. When a pinned dialer is supplied (production), the
+// connection goes to the exact IP the policy validated — no second DNS
+// resolution between check and dial. Tunnels are registered so Close
+// (browser stop / guard revocation) tears them down instead of leaving
+// approved sockets alive under a revoked policy, carry a maximum
+// lifetime, and simultaneous connections are capped.
+const (
+	guardProxyMaxConns     = 64
+	guardProxyTunnelMaxAge = time.Hour
+)
+
+// guardDialFunc dials host:port after policy validation, pinning the
+// validated IP. checkURL is the full URL the guard approved.
+type guardDialFunc func(ctx context.Context, checkURL, host string, port int) (net.Conn, error)
+
 type guardProxy struct {
 	ln    net.Listener
 	guard func(context.Context, string) error
+	dial  guardDialFunc // nil = resolve once and dial that IP (test guards)
+
+	mu     sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed bool
+	sem    chan struct{}
 }
 
 func startGuardProxy(guard func(context.Context, string) error) (*guardProxy, string, error) {
+	return startGuardProxyDial(guard, nil)
+}
+
+func startGuardProxyDial(guard func(context.Context, string) error, dial guardDialFunc) (*guardProxy, string, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, "", fmt.Errorf("guard proxy listen: %w", err)
 	}
-	p := &guardProxy{ln: ln, guard: guard}
+	p := &guardProxy{ln: ln, guard: guard, dial: dial,
+		conns: map[net.Conn]struct{}{}, sem: make(chan struct{}, guardProxyMaxConns)}
 	go p.serve()
 	return p, "http://" + ln.Addr().String(), nil
 }
 
+// Close stops listening and tears down every live tunnel.
 func (p *guardProxy) Close() {
+	p.mu.Lock()
+	p.closed = true
+	conns := make([]net.Conn, 0, len(p.conns))
+	for c := range p.conns {
+		conns = append(conns, c)
+	}
+	p.mu.Unlock()
 	_ = p.ln.Close()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (p *guardProxy) track(c net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	p.conns[c] = struct{}{}
+	return true
+}
+
+func (p *guardProxy) untrack(c net.Conn) {
+	p.mu.Lock()
+	delete(p.conns, c)
+	p.mu.Unlock()
 }
 
 func (p *guardProxy) serve() {
@@ -57,7 +109,16 @@ func (p *guardProxy) serve() {
 		if err != nil {
 			return // listener closed
 		}
-		go p.handle(c)
+		select {
+		case p.sem <- struct{}{}:
+			go func() {
+				defer func() { <-p.sem }()
+				p.handle(c)
+			}()
+		default:
+			writeProxyRefusal(c, http.StatusServiceUnavailable, "guard proxy connection limit")
+			_ = c.Close()
+		}
 	}
 }
 
@@ -65,6 +126,11 @@ func (p *guardProxy) serve() {
 // Anything malformed or unapproved is refused without contacting the
 // destination, so a refused origin observes zero hits — handshake included.
 func (p *guardProxy) handle(client net.Conn) {
+	if !p.track(client) {
+		_ = client.Close()
+		return
+	}
+	defer p.untrack(client)
 	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(30 * time.Second))
 	br := bufio.NewReader(client)
@@ -73,29 +139,31 @@ func (p *guardProxy) handle(client net.Conn) {
 		return
 	}
 
-	var checkURL, dialAddr string
+	var checkURL, host string
+	port := 0
 	if req.Method == http.MethodConnect {
 		// CONNECT authority is host:port; the inner scheme is https/wss.
 		// The guard policy treats https and wss identically (host scope).
 		checkURL = "https://" + req.Host + "/"
-		dialAddr = req.Host
-		if _, _, err := net.SplitHostPort(dialAddr); err != nil {
-			dialAddr = net.JoinHostPort(req.Host, "443")
-		}
+		host, port = splitHostPortDefault(req.Host, 443)
 	} else {
 		if req.URL == nil || req.URL.Host == "" || req.URL.Scheme == "" {
 			writeProxyRefusal(client, http.StatusBadRequest, "absolute-form proxy request required")
 			return
 		}
 		checkURL = req.URL.String()
-		dialAddr = req.URL.Host
-		if _, _, err := net.SplitHostPort(dialAddr); err != nil {
-			port := "80"
-			if strings.EqualFold(req.URL.Scheme, "https") || strings.EqualFold(req.URL.Scheme, "wss") {
-				port = "443"
-			}
-			dialAddr = net.JoinHostPort(req.URL.Hostname(), port)
+		def := 80
+		if strings.EqualFold(req.URL.Scheme, "https") || strings.EqualFold(req.URL.Scheme, "wss") {
+			def = 443
 		}
+		host, port = req.URL.Hostname(), def
+		if ps := req.URL.Port(); ps != "" {
+			port, _ = strconv.Atoi(ps)
+		}
+	}
+	if host == "" || port <= 0 || port > 65535 {
+		writeProxyRefusal(client, http.StatusBadRequest, "invalid destination")
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -107,13 +175,24 @@ func (p *guardProxy) handle(client net.Conn) {
 		return
 	}
 
-	upstream, err := net.DialTimeout("tcp", dialAddr, 10*time.Second)
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	upstream, err := p.dialPinned(dialCtx, checkURL, host, port)
+	dialCancel()
 	if err != nil {
 		writeProxyRefusal(client, http.StatusBadGateway, "dial failed")
 		return
 	}
+	if !p.track(upstream) {
+		_ = upstream.Close()
+		return
+	}
+	defer p.untrack(upstream)
 	defer upstream.Close()
-	_ = client.SetDeadline(time.Time{})
+	// Approved tunnels are long-lived but not immortal: a hard lifetime
+	// cap plus Close-teardown bounds a revoked policy's residue.
+	deadline := time.Now().Add(guardProxyTunnelMaxAge)
+	_ = client.SetDeadline(deadline)
+	_ = upstream.SetDeadline(deadline)
 
 	if req.Method == http.MethodConnect {
 		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
@@ -138,13 +217,52 @@ func (p *guardProxy) handle(client net.Conn) {
 	spliceConns(client, upstream)
 }
 
+// dialPinned uses the policy dialer when present (validated IP, no
+// re-resolution); otherwise it resolves once and dials that exact IP
+// instead of handing the hostname to a second resolver inside Dial.
+func (p *guardProxy) dialPinned(ctx context.Context, checkURL, host string, port int) (net.Conn, error) {
+	if p.dial != nil {
+		return p.dial(ctx, checkURL, host, port)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(addrs) == 0 {
+		return nil, fmt.Errorf("resolve %s: %w", host, err)
+	}
+	var d net.Dialer
+	var lastErr error
+	for _, a := range addrs {
+		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(a.IP.String(), strconv.Itoa(port)))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func splitHostPortDefault(authority string, def int) (string, int) {
+	h, ps, err := net.SplitHostPort(authority)
+	if err != nil {
+		return strings.Trim(authority, "[]"), def
+	}
+	port, err := strconv.Atoi(ps)
+	if err != nil {
+		return h, 0
+	}
+	return h, port
+}
+
 func writeProxyRefusal(c net.Conn, status int, msg string) {
 	_, _ = fmt.Fprintf(c, "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
 		status, http.StatusText(status), len(msg), msg)
 }
 
-// spliceConns copies both directions until either side ends. No deadline:
-// an approved WebSocket is legitimately long-lived.
+// spliceConns copies both directions until either side ends, the tunnel
+// lifetime cap hits, or Close tears the conns down.
 func spliceConns(a, b net.Conn) {
 	done := make(chan struct{}, 2)
 	go func() {

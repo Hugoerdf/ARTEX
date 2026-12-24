@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
@@ -267,12 +269,12 @@ func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPSer
 			logSharedBrowserFallback(err)
 			return m, false, nil
 		}
-		guard, guardID, wsPatterns, err := browserNetGuard(ctx)
+		guard, guardDial, guardID, wsPatterns, err := browserNetGuard(ctx)
 		if err != nil {
 			logSharedBrowserFallback(err)
 			return m, false, nil
 		}
-		if err := b.EnsureWithNetGuard(ctx, scope, proxy, caCertPath, holder, guardID, guard, wsPatterns); err != nil {
+		if err := b.EnsureWithNetGuard(ctx, scope, proxy, caCertPath, holder, guardID, guard, guardDial, wsPatterns); err != nil {
 			logSharedBrowserFallback(err)
 			return m, false, nil
 		}
@@ -318,26 +320,80 @@ func requireBrowserEgress(proxy string) error {
 // egress proxy every handshake traverses (mandatory in production, the
 // internal guard proxy otherwise), which re-reads scope per request like
 // the Fetch guard; the patterns alone do not refresh mid-run.
-func browserNetGuard(ctx context.Context) (func(context.Context, string) error, string, []wsBlockPattern, error) {
+func browserNetGuard(ctx context.Context) (func(context.Context, string) error, guardDialFunc, string, []wsBlockPattern, error) {
 	info, ok := agent.SandboxRunInfoFromContext(ctx)
 	if !ok {
-		return nil, "", nil, errors.New("sandbox-required browser has no task sandbox context")
+		return nil, nil, "", nil, errors.New("sandbox-required browser has no task sandbox context")
 	}
-	guard := func(cctx context.Context, rawURL string) error {
+	policyFor := func(cctx context.Context) (*sandbox.EgressPolicy, agent.SandboxRunInfo, error) {
 		fresh, err := agent.CurrentSandboxRunInfo(agent.WithSandboxRunInfo(cctx, info))
 		if err != nil {
-			return err
+			return nil, fresh, err
 		}
 		policy, err := sandbox.NewPanelEgressPolicy(fresh.TaskID, fresh.ScopeDomains, fresh.ScopeCIDRs, nil)
 		if err == nil {
 			err = policy.SetDeny(fresh.DenyRules)
 		}
 		if err != nil {
-			return fmt.Errorf("invalid task egress policy: %w", err)
+			return nil, fresh, fmt.Errorf("invalid task egress policy: %w", err)
+		}
+		return policy, fresh, nil
+	}
+	guard := func(cctx context.Context, rawURL string) error {
+		policy, _, err := policyFor(cctx)
+		if err != nil {
+			return err
 		}
 		return policy.CheckURL(cctx, rawURL)
 	}
-	return guard, "task-" + info.TaskID, scopeWebSocketPatterns(info), nil
+	// dial is the guard proxy's pinned path: full URL validation (every
+	// resolved address), scope-port enforcement when the scope names a
+	// port, then DialPinned connects to the exact validated IP — the
+	// hostname is never resolved a second time for the dial.
+	dial := func(cctx context.Context, checkURL, host string, port int) (net.Conn, error) {
+		policy, fresh, err := policyFor(cctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := policy.CheckURL(cctx, checkURL); err != nil {
+			return nil, err
+		}
+		if !scopePortAllowed(fresh.ScopeDomains, host, port) {
+			return nil, fmt.Errorf("egress denied: port %d is not in task scope for %s", port, host)
+		}
+		conn, _, err := policy.DialPinned(cctx, host, port, "browser-guard-proxy")
+		return conn, err
+	}
+	return guard, dial, "task-" + info.TaskID, scopeWebSocketPatterns(info), nil
+}
+
+// scopePortAllowed enforces a port named in scope: an entry "host:port"
+// (or "*.host:port") authorizes only that port for matching hosts; an
+// entry without a port authorizes any port. When no entry matches the
+// host at all, the URL policy has already decided — this only narrows.
+func scopePortAllowed(scopeDomains []string, host string, port int) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	matched, portless := false, false
+	for _, entry := range scopeDomains {
+		e := strings.ToLower(strings.TrimSpace(entry))
+		e = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(e, "*."), "."), ".")
+		h, ps, err := net.SplitHostPort(e)
+		if err != nil {
+			h, ps = e, ""
+		}
+		if host != h && !strings.HasSuffix(host, "."+h) {
+			continue
+		}
+		matched = true
+		if ps == "" {
+			portless = true
+			continue
+		}
+		if p, err := strconv.Atoi(ps); err == nil && p == port {
+			return true
+		}
+	}
+	return !matched || portless
 }
 
 // scopeWebSocketPatterns expresses the task scope as ordered WebSocket

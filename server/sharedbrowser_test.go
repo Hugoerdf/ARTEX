@@ -781,7 +781,7 @@ func TestDecideBrowserRequestInPath(t *testing.T) {
 	ctx := agent.WithSandboxRunInfo(context.Background(), agent.SandboxRunInfo{
 		TaskID: "7", ScopeCIDRs: []string{"198.51.100.7/32"},
 	})
-	guard, id, wsPatterns, err := browserNetGuard(ctx)
+	guard, _, id, wsPatterns, err := browserNetGuard(ctx)
 	if err != nil || id != "task-7" {
 		t.Fatalf("guard: id=%q err=%v", id, err)
 	}

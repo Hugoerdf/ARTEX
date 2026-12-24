@@ -178,31 +178,66 @@ func truncate(s string, n int) string {
 	return s[:n] + "…"
 }
 
+// secretPatterns keep a capture group for the non-secret prefix; the
+// secret itself is replaced. Order matters: URL userinfo and key=value
+// first, then auth schemes, so no pattern can half-eat another's match.
 var secretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}`),
-	regexp.MustCompile(`(?i)((?:api[_-]?key|password|passwd|secret|token)\s*[:=]\s*)\S+`),
+	regexp.MustCompile(`(://)[^/@\s]+(@)`), // URL userinfo: scheme://user:pass@host
+	regexp.MustCompile(`(?i)(\b(?:api[_-]?key|password|passwd|secret|token|private[_-]?key|auth)\s*[:=]\s*)\S+`),
+	regexp.MustCompile(`(?i)(authorization\s*[:=]?\s*basic\s+)\S+`),
+	regexp.MustCompile(`(?i)(\bbasic\s+)[A-Za-z0-9+/=]{8,}`),
+	regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}`), // full base64/base64url
+}
+
+// bareSecretPatterns match whole credential shapes with no safe prefix.
+var bareSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{8,}\b`),
+	regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\b`), // JWT
+	regexp.MustCompile(`\bghp_[A-Za-z0-9]{20,}\b`),
+	regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`),
+	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
+	regexp.MustCompile(`\bxox[bpas]-[A-Za-z0-9\-]{10,}\b`),
+}
+
+// redactText masks secret-looking material in one string. Idempotent:
+// "[redacted]" never re-matches a secret shape.
+func redactText(s string) string {
+	for i, re := range secretPatterns {
+		if i == 0 { // userinfo keeps the @ separator
+			s = re.ReplaceAllString(s, "${1}[redacted]${2}")
+			continue
+		}
+		s = re.ReplaceAllString(s, "${1}[redacted]")
+	}
+	for _, re := range bareSecretPatterns {
+		s = re.ReplaceAllString(s, "[redacted]")
+	}
+	return s
 }
 
 // RedactRequest returns a copy with secret-looking material masked, so the
-// minimal context leaving the Core never carries credentials.
+// minimal context leaving the Core never carries credentials. Slices are
+// copied first: the caller's backing arrays are never mutated.
 func RedactRequest(req ReviewRequest) ReviewRequest {
-	redact := func(s string) string {
-		for _, re := range secretPatterns {
-			s = re.ReplaceAllString(s, "${1}[redacted]")
+	req.Objective = redactText(req.Objective)
+	req.Plan = redactText(req.Plan)
+	if req.Constraints != nil {
+		req.Constraints = append([]Constraint(nil), req.Constraints...)
+		for i := range req.Constraints {
+			req.Constraints[i].Text = redactText(req.Constraints[i].Text)
 		}
-		return s
 	}
-	req.Objective = redact(req.Objective)
-	req.Plan = redact(req.Plan)
-	for i := range req.Constraints {
-		req.Constraints[i].Text = redact(req.Constraints[i].Text)
+	if req.Scope != nil {
+		req.Scope = append([]string(nil), req.Scope...)
+		for i := range req.Scope {
+			req.Scope[i] = redactText(req.Scope[i])
+		}
 	}
-	for i := range req.Scope {
-		req.Scope[i] = redact(req.Scope[i])
-	}
-	for i := range req.EvidenceRefs {
-		req.EvidenceRefs[i] = redact(req.EvidenceRefs[i])
+	if req.EvidenceRefs != nil {
+		req.EvidenceRefs = append([]string(nil), req.EvidenceRefs...)
+		for i := range req.EvidenceRefs {
+			req.EvidenceRefs[i] = redactText(req.EvidenceRefs[i])
+		}
 	}
 	return req
 }

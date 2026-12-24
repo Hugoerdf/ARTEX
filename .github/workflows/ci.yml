@@ -6,7 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-jobs:
+permissions:
+  contents: read
+  
+  jobs:
   # Which areas a pull request, or a push to main, changes. Each job below runs
   # only for its area; a manual run, and any failure of this job, run every job.
   changes:

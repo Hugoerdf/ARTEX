@@ -130,3 +130,93 @@ func TestGuardProxyEnforcesGuardBeforeDial(t *testing.T) {
 		t.Fatalf("allowed origin hits = %d, want 2", n)
 	}
 }
+
+// P2 audit: Close tears down live tunnels, the pinned dialer is used
+// (no hostname re-resolution), and scope ports are enforced.
+func TestGuardProxyCloseTearsDownTunnelAndPins(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	defer upstream.Close()
+	upHost := strings.TrimPrefix(upstream.URL, "http://")
+
+	var dialedHost atomic.Value
+	dial := func(ctx context.Context, checkURL, host string, port int) (net.Conn, error) {
+		dialedHost.Store(fmt.Sprintf("%s:%d", host, port))
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", upHost) // pinned target for the test
+	}
+	guard := func(context.Context, string) error { return nil }
+	p, proxyURL, err := startGuardProxyDial(guard, dial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyAddr := strings.TrimPrefix(proxyURL, "http://")
+	c, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := io.WriteString(c, "CONNECT example.com:8443 HTTP/1.1\r\nHost: example.com:8443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("CONNECT via pinned dial: resp=%v err=%v", resp, err)
+	}
+	if got := dialedHost.Load(); got != "example.com:8443" {
+		t.Fatalf("pinned dialer got %v, want example.com:8443", got)
+	}
+	// Tunnel is live; Close must tear it down.
+	p.Close()
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := br.ReadByte(); err == nil {
+		t.Fatal("tunnel survived guard proxy Close")
+	}
+}
+
+func TestScopePortAllowed(t *testing.T) {
+	cases := []struct {
+		scope []string
+		host  string
+		port  int
+		want  bool
+	}{
+		{[]string{"example.com:8443"}, "example.com", 8443, true},
+		{[]string{"example.com:8443"}, "example.com", 443, false},
+		{[]string{"*.example.com:8443"}, "api.example.com", 8443, true},
+		{[]string{"example.com"}, "example.com", 22, true},
+		{[]string{"other.com:8443"}, "example.com", 443, true}, // policy decides host
+		{nil, "example.com", 443, true},
+	}
+	for _, tc := range cases {
+		if got := scopePortAllowed(tc.scope, tc.host, tc.port); got != tc.want {
+			t.Fatalf("scopePortAllowed(%v,%s,%d)=%v want %v", tc.scope, tc.host, tc.port, got, tc.want)
+		}
+	}
+}
+
+// P2 audit: simultaneous connections are capped; excess gets 503.
+func TestGuardProxyConnectionCap(t *testing.T) {
+	guard := func(context.Context, string) error { return nil }
+	p, proxyURL, err := startGuardProxy(guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	// Exhaust the semaphore directly: deterministic, no 64 sockets.
+	for i := 0; i < guardProxyMaxConns; i++ {
+		p.sem <- struct{}{}
+	}
+	c, err := net.DialTimeout("tcp", strings.TrimPrefix(proxyURL, "http://"), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("over-cap connection: resp=%v err=%v, want 503", resp, err)
+	}
+}

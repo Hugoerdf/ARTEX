@@ -88,7 +88,7 @@ try { new WebSocket("%s/ws"); } catch (e) {}
 	// carry an exception for exactly the allowed origin's host:port.
 	allowedHost := strings.TrimPrefix(allowed.URL, "http://")
 	wsPatterns := websocketBlockPatterns([]string{allowedHost}, nil)
-	if err := b.EnsureWithNetGuard(ctx, "e2e-guard", "", "", "e2e", "e2e-guard-1", guard, wsPatterns); err != nil {
+	if err := b.EnsureWithNetGuard(ctx, "e2e-guard", "", "", "e2e", "e2e-guard-1", guard, nil, wsPatterns); err != nil {
 		t.Fatalf("start shared browser: %v", err)
 	}
 
