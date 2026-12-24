@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -272,6 +273,173 @@ func fakeRunningWithConfig(cfg sharedBrowserConfig) *sharedBrowser {
 		done:      make(chan struct{}),
 	}
 	return b
+}
+
+// TestSharedBrowserSessionWaitsForGuardArming: a concurrent session() caller
+// (e.g. Navigate) must not receive the session before Fetch.enable has
+// completed, or the page loads with the egress guard not yet armed and the
+// first subresource/fetch/WebSocket request escapes (CI browser-negatives).
+func TestSharedBrowserSessionWaitsForGuardArming(t *testing.T) {
+	c2pR, c2pW := io.Pipe()
+	p2cR, p2cW := io.Pipe()
+	enableSeen := make(chan struct{})
+	releaseEnable := make(chan struct{})
+	go func() {
+		defer c2pW.Close()
+		tr := newPipeCDPTransport(c2pW, p2cR)
+		for {
+			raw, err := tr.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     int64  `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(raw, &req) != nil {
+				continue
+			}
+			result := map[string]any{}
+			switch req.Method {
+			case "Target.attachToTarget":
+				result["sessionId"] = "sess-1"
+			case "Fetch.enable":
+				close(enableSeen)
+				<-releaseEnable
+			}
+			resp, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
+			if err := tr.WriteMessage(resp); err != nil {
+				return
+			}
+		}
+	}()
+
+	b := newSharedBrowser(context.Background(), sharedBrowserConfig{})
+	b.conn = newPipeCDP(p2cW, c2pR, nil)
+	defer b.conn.Close()
+	b.netGuard = func(context.Context, string) error { return nil }
+
+	type res struct {
+		sid string
+		err error
+	}
+	first := make(chan res, 1)
+	go func() {
+		sid, _, err := b.session(context.Background(), "target-1")
+		first <- res{sid, err}
+	}()
+	<-enableSeen // attach done, Fetch.enable in flight, not yet armed
+
+	second := make(chan res, 1)
+	go func() {
+		sid, _, err := b.session(context.Background(), "target-1")
+		second <- res{sid, err}
+	}()
+	select {
+	case r := <-second:
+		t.Fatalf("second session() returned %+v before Fetch.enable completed; guard not armed", r)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(releaseEnable)
+	for name, ch := range map[string]chan res{"first": first, "second": second} {
+		select {
+		case r := <-ch:
+			if r.err != nil || r.sid != "sess-1" {
+				t.Fatalf("%s session() = %+v, want sess-1", name, r)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s session() did not return after Fetch.enable", name)
+		}
+	}
+}
+
+// TestSharedBrowserWebSocketGuardArming: session() must arm the WebSocket
+// handshake block (Network.setBlockedURLs) before caching the session —
+// Fetch never pauses a handshake. Ordered patterns first, legacy catch-all
+// fallback, and fail-closed (no cached session) when neither arms.
+func TestSharedBrowserWebSocketGuardArming(t *testing.T) {
+	run := func(t *testing.T, failOrdered, failLegacy bool) (*sharedBrowser, []string, error) {
+		t.Helper()
+		c2pR, c2pW := io.Pipe()
+		p2cR, p2cW := io.Pipe()
+		var mu sync.Mutex
+		var calls []string
+		go func() {
+			defer c2pW.Close()
+			tr := newPipeCDPTransport(c2pW, p2cR)
+			for {
+				raw, err := tr.ReadMessage()
+				if err != nil {
+					return
+				}
+				var req struct {
+					ID     int64           `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if json.Unmarshal(raw, &req) != nil {
+					continue
+				}
+				mu.Lock()
+				calls = append(calls, req.Method+" "+string(req.Params))
+				mu.Unlock()
+				resp := map[string]any{"id": req.ID, "result": map[string]any{}}
+				switch req.Method {
+				case "Target.attachToTarget":
+					resp["result"] = map[string]any{"sessionId": "sess-1"}
+				case "Network.setBlockedURLs":
+					ordered := strings.Contains(string(req.Params), "urlPatterns")
+					if (ordered && failOrdered) || (!ordered && failLegacy) {
+						resp = map[string]any{"id": req.ID, "error": map[string]any{"code": -32602, "message": "unsupported"}}
+					}
+				}
+				out, _ := json.Marshal(resp)
+				if err := tr.WriteMessage(out); err != nil {
+					return
+				}
+			}
+		}()
+		b := newSharedBrowser(context.Background(), sharedBrowserConfig{})
+		b.conn = newPipeCDP(p2cW, c2pR, nil)
+		t.Cleanup(b.conn.Close)
+		b.netGuard = func(context.Context, string) error { return nil }
+		b.wsPatterns = websocketBlockPatterns([]string{"example.com"}, nil)
+		_, _, err := b.session(context.Background(), "target-1")
+		mu.Lock()
+		defer mu.Unlock()
+		return b, append([]string(nil), calls...), err
+	}
+
+	// Ordered patterns arm: exception present, no legacy call.
+	b, calls, err := run(t, false, false)
+	if err != nil {
+		t.Fatalf("ordered arming: %v", err)
+	}
+	joined := strings.Join(calls, "\n")
+	if !strings.Contains(joined, `"urlPattern":"wss://example.com:*/*"`) ||
+		!strings.Contains(joined, `"urlPattern":"ws://*:*/*"`) ||
+		strings.Contains(joined, `"urls"`) {
+		t.Fatalf("ordered setBlockedURLs params wrong:\n%s", joined)
+	}
+	if b.sessions["target-1"] != "sess-1" {
+		t.Fatal("session not cached after guard armed")
+	}
+
+	// Ordered unsupported: legacy catch-all fallback arms.
+	if _, calls, err = run(t, true, false); err != nil {
+		t.Fatalf("legacy fallback: %v", err)
+	} else if joined = strings.Join(calls, "\n"); !strings.Contains(joined, `"urls":["ws://*","wss://*"]`) {
+		t.Fatalf("legacy fallback params wrong:\n%s", joined)
+	}
+
+	// Neither arms: fail-closed, session refused and not cached.
+	b, _, err = run(t, true, true)
+	if err == nil {
+		t.Fatal("session must fail closed when websocket guard cannot arm")
+	}
+	if _, cached := b.sessions["target-1"]; cached {
+		t.Fatal("unarmed session must not be cached")
+	}
 }
 
 // TestSharedBrowserCDPIsolationAndAuth verifies that the server-owned CDP proxy
@@ -613,9 +781,26 @@ func TestDecideBrowserRequestInPath(t *testing.T) {
 	ctx := agent.WithSandboxRunInfo(context.Background(), agent.SandboxRunInfo{
 		TaskID: "7", ScopeCIDRs: []string{"198.51.100.7/32"},
 	})
-	guard, id, err := browserNetGuard(ctx)
+	guard, id, wsPatterns, err := browserNetGuard(ctx)
 	if err != nil || id != "task-7" {
 		t.Fatalf("guard: id=%q err=%v", id, err)
+	}
+	// The /32 scope becomes a WebSocket allow exception ahead of the
+	// ws/wss catch-all block (Fetch never sees the handshake).
+	var sawAllow, sawCatchAll bool
+	for _, pat := range wsPatterns {
+		if !pat.Block && pat.URLPattern == "wss://198.51.100.7:*/*" {
+			sawAllow = true
+		}
+		if pat.Block && pat.URLPattern == "ws://*:*/*" {
+			sawCatchAll = true
+			if !sawAllow {
+				t.Fatal("websocket catch-all precedes the in-scope exception")
+			}
+		}
+	}
+	if !sawAllow || !sawCatchAll {
+		t.Fatalf("websocket patterns missing exception/catch-all: %+v", wsPatterns)
 	}
 	for _, u := range []string{"http://198.51.100.7/page", "https://198.51.100.7/app.js", "wss://198.51.100.7/socket", "data:text/plain,hi", "blob:http://198.51.100.7/x"} {
 		if err := decideBrowserRequest(context.Background(), guard, u); err != nil {

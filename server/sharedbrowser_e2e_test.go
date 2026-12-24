@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,9 +26,9 @@ import (
 //
 // Known limitation, deliberately not asserted here: requests issued from a
 // service worker or dedicated worker target are not covered by the page
-// Fetch interception. In production that path is contained by the mandatory
-// egress proxy plus QUIC/WebRTC being disabled; this test runs without a
-// proxy to isolate the guard itself.
+// Fetch interception. That path is contained by the proxy every request
+// traverses (mandatory egress proxy in production, internal guard proxy
+// here) plus QUIC/WebRTC being disabled.
 func TestSharedBrowserE2ENetGuard(t *testing.T) {
 	if os.Getenv("ARTEX_BROWSER_E2E") != "1" {
 		t.Skip("set ARTEX_BROWSER_E2E=1 to run the real-Chromium egress guard test")
@@ -37,8 +38,13 @@ func TestSharedBrowserE2ENetGuard(t *testing.T) {
 	}
 
 	var blockedHits atomic.Int64
+	var blockedPathsMu sync.Mutex
+	var blockedPaths []string
 	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blockedHits.Add(1)
+		blockedPathsMu.Lock()
+		blockedPaths = append(blockedPaths, r.Method+" "+r.URL.Path)
+		blockedPathsMu.Unlock()
 		fmt.Fprint(w, "BLOCKED_ORIGIN_REACHED")
 	}))
 	defer blocked.Close()
@@ -75,7 +81,14 @@ try { new WebSocket("%s/ws"); } catch (e) {}
 	defer b.Stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	if err := b.EnsureWithNetGuard(ctx, "e2e-guard", "", "", "e2e", "e2e-guard-1", guard); err != nil {
+	// No external proxy is passed: EnsureWithNetGuard must start its
+	// internal guard proxy so the WebSocket handshake — invisible to
+	// Fetch interception and to Network.setBlockedURLs — is decided by
+	// the guard before it can reach the refused origin. The patterns
+	// carry an exception for exactly the allowed origin's host:port.
+	allowedHost := strings.TrimPrefix(allowed.URL, "http://")
+	wsPatterns := websocketBlockPatterns([]string{allowedHost}, nil)
+	if err := b.EnsureWithNetGuard(ctx, "e2e-guard", "", "", "e2e", "e2e-guard-1", guard, wsPatterns); err != nil {
 		t.Fatalf("start shared browser: %v", err)
 	}
 
@@ -95,7 +108,10 @@ try { new WebSocket("%s/ws"); } catch (e) {}
 		// Give refused attempts time to (incorrectly) arrive before judging.
 		time.Sleep(2 * time.Second)
 		if n := blockedHits.Load(); n != 0 {
-			t.Fatalf("%s: refused origin received %d hits, want 0", stage, n)
+			blockedPathsMu.Lock()
+			paths := strings.Join(blockedPaths, ", ")
+			blockedPathsMu.Unlock()
+			t.Fatalf("%s: refused origin received %d hits (%s), want 0", stage, n, paths)
 		}
 	}
 
