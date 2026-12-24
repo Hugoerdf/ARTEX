@@ -191,3 +191,26 @@ type advisorFunc func(ctx context.Context, req ReviewRequest) (ReviewResponse, e
 func (f advisorFunc) Review(ctx context.Context, req ReviewRequest) (ReviewResponse, error) {
 	return f(ctx, req)
 }
+
+func TestRedactRequestAllFields(t *testing.T) {
+	req := ReviewRequest{
+		Objective:    "token=abc123456",
+		Plan:         "Bearer abc123456",
+		Constraints:  []Constraint{{Kind: "deny", Text: "api_key=abc123456"}},
+		Scope:        []string{"https://x.test/?secret=abc123456"},
+		EvidenceRefs: []string{"password=abc123456"},
+	}
+	out := RedactRequest(req)
+	joined := out.Objective + out.Plan + out.Constraints[0].Text + out.Scope[0] + out.EvidenceRefs[0]
+	if strings.Contains(joined, "abc123456") {
+		t.Fatalf("secret survived redaction: %s", joined)
+	}
+}
+
+func TestAPIKeyAdvisorRefusesPlainHTTPRemote(t *testing.T) {
+	a := APIKeyAdvisor{Endpoint: "http://example.com/review"}
+	if _, err := a.Review(context.Background(), ReviewRequest{RequestID: "r1"}); err == nil ||
+		!strings.Contains(err.Error(), "https") {
+		t.Fatalf("expected https refusal, got %v", err)
+	}
+}
