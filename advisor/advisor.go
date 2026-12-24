@@ -195,6 +195,15 @@ func RedactRequest(req ReviewRequest) ReviewRequest {
 	}
 	req.Objective = redact(req.Objective)
 	req.Plan = redact(req.Plan)
+	for i := range req.Constraints {
+		req.Constraints[i].Text = redact(req.Constraints[i].Text)
+	}
+	for i := range req.Scope {
+		req.Scope[i] = redact(req.Scope[i])
+	}
+	for i := range req.EvidenceRefs {
+		req.EvidenceRefs[i] = redact(req.EvidenceRefs[i])
+	}
 	return req
 }
 

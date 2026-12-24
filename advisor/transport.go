@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,6 +46,12 @@ type APIKeyAdvisor struct {
 func (a APIKeyAdvisor) Review(ctx context.Context, req ReviewRequest) (ReviewResponse, error) {
 	if a.Endpoint == "" {
 		return ReviewResponse{}, fmt.Errorf("advisor: api endpoint not configured")
+	}
+	// The request carries plan context and possibly a bearer key: plain
+	// http is only acceptable to a loopback bridge on this machine.
+	if u, err := url.Parse(a.Endpoint); err != nil || u.Host == "" ||
+		(u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname()))) {
+		return ReviewResponse{}, fmt.Errorf("advisor: endpoint must be https (http only to loopback): %q", a.Endpoint)
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -176,4 +184,12 @@ func (c FileLinkChannel) Await(ctx context.Context, requestID string) (ReviewRes
 		case <-time.After(interval):
 		}
 	}
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
