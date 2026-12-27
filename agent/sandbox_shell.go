@@ -242,9 +242,11 @@ func hasSandboxTmuxSession(ctx context.Context, sock, sid string, tc *actool.Too
 	return resp.ExitCode == 0, nil
 }
 
+// tmux sanitizes control characters in format output (a tab separator
+// comes back as "_"), so fields are joined with "|" instead.
 func listSandboxTmuxSessions(ctx context.Context, sock string, tc *actool.ToolContext) ([]sandboxTmuxSession, error) {
 	resp, err := sandboxShellExec(ctx, []string{
-		"tmux", "-S", sock, "list-sessions", "-F", "#{session_name}\t#{pane_dead}\t#{pane_current_command}",
+		"tmux", "-S", sock, "list-sessions", "-F", "#{session_name}|#{pane_dead}|#{pane_current_command}",
 	}, tc, 5000)
 	if err != nil {
 		return nil, err
@@ -262,7 +264,7 @@ func listSandboxTmuxSessions(ctx context.Context, sock string, tc *actool.ToolCo
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 3)
+		parts := strings.SplitN(line, "|", 3)
 		sid := parts[0]
 		if !validSandboxSessionID(sid) {
 			continue
@@ -289,21 +291,34 @@ func captureSandboxTmuxPane(ctx context.Context, sock, sid string, tc *actool.To
 	if !exists {
 		return "", false, nil, false, fmt.Errorf("session not found: %s", sid)
 	}
-	stResp, err := sandboxShellExec(ctx, []string{
-		"tmux", "-S", sock, "display-message", "-p", "-t", exactPaneTarget(sid), "#{pane_dead}\t#{pane_dead_status}",
-	}, tc, 5000)
-	if err != nil {
-		return "", false, nil, false, err
-	}
-	if stResp.ExitCode != 0 || strings.TrimSpace(stResp.Stdout) == "" {
-		return "", false, nil, false, fmt.Errorf("session not found: %s", sid)
-	}
-	parts := strings.SplitN(strings.TrimSpace(stResp.Stdout), "\t", 2)
-	dead := len(parts) > 0 && parts[0] == "1"
-	running = !dead
-	if dead && len(parts) > 1 && parts[1] != "" {
-		if n, parseErr := strconv.Atoi(parts[1]); parseErr == nil {
-			exitCode = &n
+	// tmux can report pane_dead=1 a beat before pane_dead_status is
+	// populated; retry briefly so an exited session keeps its exit code.
+	var dead bool
+	for attempt := 0; ; attempt++ {
+		stResp, err := sandboxShellExec(ctx, []string{
+			"tmux", "-S", sock, "display-message", "-p", "-t", exactPaneTarget(sid), "#{pane_dead}|#{pane_dead_status}",
+		}, tc, 5000)
+		if err != nil {
+			return "", false, nil, false, err
+		}
+		if stResp.ExitCode != 0 || strings.TrimSpace(stResp.Stdout) == "" {
+			return "", false, nil, false, fmt.Errorf("session not found: %s", sid)
+		}
+		parts := strings.SplitN(strings.TrimSpace(stResp.Stdout), "|", 2)
+		dead = len(parts) > 0 && parts[0] == "1"
+		running = !dead
+		if dead && len(parts) > 1 && parts[1] != "" {
+			if n, parseErr := strconv.Atoi(parts[1]); parseErr == nil {
+				exitCode = &n
+			}
+		}
+		if !dead || exitCode != nil || attempt >= 25 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return "", running, exitCode, false, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
 

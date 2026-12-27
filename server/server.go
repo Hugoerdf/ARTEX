@@ -3106,7 +3106,7 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	limit := min(atoiDefault(q.Get("limit"), 300), 500)
+	limit := max(1, min(atoiDefault(q.Get("limit"), 300), 500))
 	// No paging params → preserve the legacy bare-array response so existing callers
 	// (and the poll) keep working unchanged.
 	if q.Get("before") == "" && q.Get("page") == "" {
@@ -4845,7 +4845,9 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 		// a page reload / proxy timeout cancelled it mid-run ("context canceled"). The
 		// steps + final answer stream back live via SSE (worker="mainagent"), so the
 		// handler returns immediately and the browser never needs to hold the request.
+		s.conversationWG.Add(1)
 		go func() {
+			defer s.conversationWG.Done()
 			var answer string
 			var turnErr error
 			defer func() {

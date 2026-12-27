@@ -1033,8 +1033,10 @@ func TestRewriteDeleteHostTakesTrace(t *testing.T) {
 	}
 }
 
-// An exchange id can repeat. Each of the three INSERT OR REPLACE paths clears
-// the trace left under the id first, so the new exchange is never flagged.
+// Exchange ids are unique by construction now (nanosecond time + full
+// sequence), but the INSERT OR REPLACE path still clears any trace left
+// under a reused id, so a replaced exchange is never flagged with the
+// previous one's trace.
 func TestRewriteIDCollisionClearsTrace(t *testing.T) {
 	paths := map[string]func(tr *Traffic){
 		"record": func(tr *Traffic) { tr.record(newFlow("c.example", "GET", "/", nil, nil)) },
@@ -1051,26 +1053,15 @@ func TestRewriteIDCollisionClearsTrace(t *testing.T) {
 	}
 	for name, write := range paths {
 		tr, _ := openTraffic(t)
-		var id string
-		for attempt := 0; ; attempt++ {
-			id = fmt.Sprintf("%d-%04d", time.Now().Unix(), (tr.seq.Load()+1)%10000)
-			if _, err := tr.DB().Exec(`INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome) VALUES(?,0,'request',1,'applied')`, id); err != nil {
-				t.Fatal(err)
-			}
-			write(tr)
-			var got string
-			if err := tr.DB().QueryRow(`SELECT id FROM exchanges ORDER BY rowid DESC LIMIT 1`).Scan(&got); err != nil {
-				t.Fatal(err)
-			}
-			if got == id {
-				break
-			}
-			if attempt == 5 {
-				t.Fatalf("%s: could not land on the planted id", name)
-			}
-			if _, err := tr.DB().Exec(`DELETE FROM exchange_rewrites`); err != nil {
-				t.Fatal(err)
-			}
+		write(tr)
+		id := onlyExchangeID(t, tr)
+		if _, err := tr.DB().Exec(`INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome) VALUES(?,0,'request',1,'applied')`, id); err != nil {
+			t.Fatal(err)
+		}
+		// Force the collision the id format now prevents: re-insert under
+		// the same id through the shared insert path.
+		if err := tr.insertExchange(id, time.Now().Unix(), "c.example", "GET", "/", "http://c.example/", 200, "", 0, 0, "", storedBody{}, "", storedBody{}); err != nil {
+			t.Fatalf("%s: re-insert: %v", name, err)
 		}
 		if ok, _, err := tr.RewriteInfo(id); err != nil || ok {
 			t.Fatalf("%s: the new exchange inherited the old trace", name)

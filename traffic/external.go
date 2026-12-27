@@ -65,9 +65,8 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	reqB := t.spill([]byte(e.RequestBody), e.RequestHeaders["content-type"])
 	respB := t.spill([]byte(e.ResponseBody), respCT)
 
-	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	id := t.newExchangeID(now)
 
 	if err := t.insertExchange(id, now.Unix(), host, method, db.TemplatePath(u.EscapedPath()), u.String(), status, respCT, len(e.RequestBody), len(e.ResponseBody), reqHead, reqB, respHead, respB); err != nil {
 		slog.Error("[traffic] failed to ingest external exchange", "url", u.String(), "err", err)
@@ -86,7 +85,7 @@ func (t *Traffic) insertExchange(id string, ts int64, host, method, urlTemplate,
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 
-	// An id can repeat (seconds plus a rolling counter); the trace of the
+	// If an id is ever reused, the trace of the
 	// exchange it replaces must not stay attached to this one.
 	if _, err := tx.Exec(`DELETE FROM exchange_rewrites WHERE exchange_id=?`, id); err != nil {
 		return fmt.Errorf("clearing rewrite trace: %w", err)

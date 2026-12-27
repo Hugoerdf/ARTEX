@@ -111,8 +111,8 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			}
 			var b strings.Builder
 			b.WriteString("---\n")
-			fmt.Fprintf(&b, "name: %s\n", a.Name)
-			fmt.Fprintf(&b, "description: %s\n", a.Description)
+			fmt.Fprintf(&b, "name: %s\n", yamlScalar(a.Name))
+			fmt.Fprintf(&b, "description: %s\n", yamlScalar(a.Description))
 			b.WriteString("---\n")
 			if strings.TrimSpace(a.Instructions) != "" {
 				b.WriteString(a.Instructions)

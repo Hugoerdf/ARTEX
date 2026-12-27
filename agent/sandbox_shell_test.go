@@ -224,7 +224,7 @@ func TestSandboxShellEnforcesMaxSessionsCap(t *testing.T) {
 			if slices.Contains(req.Argv, "list-sessions") {
 				var lines []string
 				for i := 1; i <= sandboxShellMaxSessions; i++ {
-					lines = append(lines, "s"+string(rune('0'+i))+"\t0\tbash")
+					lines = append(lines, "s"+string(rune('0'+i))+"|0|bash")
 				}
 				return sandbox.ExecResponse{Stdout: strings.Join(lines, "\n")}, nil
 			}
@@ -264,7 +264,7 @@ func TestSandboxShellFullLifecycleUsesExactTargetsAndHexSend(t *testing.T) {
 				}
 				var lines []string
 				for sid := range sessions {
-					lines = append(lines, sid+"\t0\tpython3")
+					lines = append(lines, sid+"|0|python3")
 				}
 				return sandbox.ExecResponse{Stdout: strings.Join(lines, "\n")}, nil
 			case slices.Contains(req.Argv, "new-session"):
@@ -284,7 +284,7 @@ func TestSandboxShellFullLifecycleUsesExactTargetsAndHexSend(t *testing.T) {
 				if !strings.HasPrefix(req.Argv[6], "=") || !strings.HasSuffix(req.Argv[6], ":") {
 					t.Errorf("display-message must use exact pane target '=sid:', got %q", req.Argv[6])
 				}
-				return sandbox.ExecResponse{Stdout: "0\t"}, nil
+				return sandbox.ExecResponse{Stdout: "0|"}, nil
 			case req.Argv[3] == "send-keys":
 				if !strings.HasPrefix(req.Argv[5], "=") || !strings.HasSuffix(req.Argv[5], ":") {
 					t.Errorf("send-keys must use exact pane target '=sid:', got %q", req.Argv[5])

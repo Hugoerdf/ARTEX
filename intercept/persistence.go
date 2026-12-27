@@ -16,6 +16,9 @@ var PersistenceTools = []string{
 	"create_custom_tool", "update_custom_tool",
 	"create_mcp", "update_mcp",
 	"create_skill", "update_skill_file",
+	// delete_assets_by_host hard-deletes assets across every task; a
+	// prompt-injected agent must not run it without operator approval.
+	"delete_assets_by_host",
 }
 
 // IsPersistenceTool reports whether name is one of PersistenceTools.

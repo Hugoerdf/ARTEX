@@ -41,7 +41,7 @@ type RawTCPFilter struct {
 
 func (t *Traffic) newRawTCPStreamID(started time.Time) string {
 	n := t.seq.Add(1)
-	return fmt.Sprintf("tcp-%d-%04d", started.UnixMilli(), n%10000)
+	return fmt.Sprintf("tcp-%d-%d", started.UnixNano(), n)
 }
 
 // spillRawDir stores one direction's captured bytes: up to previewCap stays

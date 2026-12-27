@@ -16,9 +16,9 @@ func builtinAsk(enabled bool) db.InterceptRule {
 	}
 }
 
-func TestPersistenceToolsAreSixNamedTools(t *testing.T) {
-	if len(PersistenceTools) != 6 {
-		t.Fatalf("got %d persistence tools, want 6", len(PersistenceTools))
+func TestPersistenceToolsAreSevenNamedTools(t *testing.T) {
+	if len(PersistenceTools) != 7 {
+		t.Fatalf("got %d persistence tools, want 7", len(PersistenceTools))
 	}
 	for _, name := range PersistenceTools {
 		if !IsPersistenceTool(name) {
@@ -84,5 +84,18 @@ func TestUserDenyWinsOverApproval(t *testing.T) {
 	dec, ok := ic.MatchPersistence("create_custom_tool", nil)
 	if !ok || dec.Action != "deny" {
 		t.Fatalf("got %+v ok=%v, want deny", dec, ok)
+	}
+}
+
+func TestDeleteAssetsByHostNeedsApproval(t *testing.T) {
+	ic := New(nil)
+	ic.SetRulesForTest([]db.InterceptRule{{
+		ID: 2, Name: "[built-in] Destructive change: delete assets by host", Enabled: true, Priority: 95,
+		MatchTarget: "tool_name", MatchType: "regex", Pattern: `^delete_assets_by_host$`,
+		Action: "ask", Message: "approve the deletion",
+	}})
+	dec, ok := ic.MatchPersistence("delete_assets_by_host", []byte(`{"host":"example.com"}`))
+	if !ok || dec.Action != "ask" || !dec.HumanOnly {
+		t.Fatalf("got %+v ok=%v, want a human-only ask", dec, ok)
 	}
 }

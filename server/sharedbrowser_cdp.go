@@ -195,21 +195,17 @@ func (c *cdpConn) readLoop() {
 }
 
 func (c *cdpConn) broadcastRawEvent(raw []byte) {
-	// Snapshot subscribers under the lock, send without it (same
-	// dispatch pattern as sharedBrowser.publish).
+	// Sends are non-blocking, so hold the lock across them: shutdown()
+	// closes subscriber channels under the same lock, and sending on a
+	// channel it just closed would panic even inside select/default.
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if len(c.evSubs) == 0 {
-		c.mu.Unlock()
 		return
 	}
 	cp := make(json.RawMessage, len(raw))
 	copy(cp, raw)
-	subs := make([]chan json.RawMessage, 0, len(c.evSubs))
 	for ch := range c.evSubs {
-		subs = append(subs, ch)
-	}
-	c.mu.Unlock()
-	for _, ch := range subs {
 		select {
 		case ch <- cp:
 		default:

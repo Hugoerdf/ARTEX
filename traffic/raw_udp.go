@@ -34,7 +34,7 @@ type RawUDPFilter struct {
 
 func (t *Traffic) newRawUDPDatagramID(ts time.Time) string {
 	n := t.seq.Add(1)
-	return fmt.Sprintf("udp-%d-%04d", ts.UnixMilli(), n%10000)
+	return fmt.Sprintf("udp-%d-%d", ts.UnixNano(), n)
 }
 
 // RecordRawUDPDatagram persists one forwarded UDP datagram into

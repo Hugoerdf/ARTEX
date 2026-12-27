@@ -32,6 +32,11 @@ func recordSandboxProxyName(taskID, name string) {
 	}
 	sandboxProxyMu.Lock()
 	defer sandboxProxyMu.Unlock()
+	if len(sandboxProxies) >= 4096 {
+		// Bound the registry in a long-lived process; entries are
+		// re-recorded on the task's next sandbox call.
+		clear(sandboxProxies)
+	}
 	entry := sandboxProxies[taskID]
 	if entry == nil {
 		entry = &sandboxProxyEntry{}

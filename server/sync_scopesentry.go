@@ -136,8 +136,14 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 	if m == nil {
 		m = &db.MCPServer{Name: scopeSentryMCPName, Transport: "http", Env: json.RawMessage(`{"X-API-Key":""}`)}
 	}
-	if body.URL != "" {
+	if body.URL != "" && body.URL != m.URL {
 		m.URL = body.URL
+		if body.APIKey == "" {
+			// A stored secret never follows a new destination: changing the
+			// URL without re-entering the key clears it (same rule as
+			// unmaskMCPEnv on the normal MCP path).
+			m.Env = json.RawMessage(`{"X-API-Key":""}`)
+		}
 	}
 	if body.APIKey != "" {
 		env, _ := json.Marshal(map[string]string{"X-API-Key": body.APIKey})

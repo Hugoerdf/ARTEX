@@ -76,6 +76,11 @@ func (s *Server) initSideQuestions() {
 		if ok && (old[0] > snap.RunID || old[0] == snap.RunID && old[1] >= snap.Version) {
 			return
 		}
+		if len(state.seen) >= 4096 {
+			// Bound dedup state in a long-lived process; latest/pending
+			// keep their own entries, seen is only a replay guard.
+			clear(state.seen)
+		}
 		state.latest[key] = snap
 		state.seen[key] = [2]int64{snap.RunID, snap.Version}
 		state.pending[key] = snap

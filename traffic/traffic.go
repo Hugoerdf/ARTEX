@@ -768,7 +768,15 @@ func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	if t.tunneling(host) {
 		return
 	}
-	until := time.Now().Add(passthroughTTL)
+	now := time.Now()
+	// Sweep expired marks here so hosts that never return do not accumulate.
+	t.pass.Range(func(k, v any) bool {
+		if exp, ok := v.(time.Time); !ok || !now.Before(exp) {
+			t.pass.CompareAndDelete(k, v)
+		}
+		return true
+	})
+	until := now.Add(passthroughTTL)
 	if _, loaded := t.pass.LoadOrStore(host, until); !loaded {
 		slog.Warn("[traffic] MITM failed, falling back to passthrough", "host", host, "ttl", passthroughTTL, "err", err)
 	}
@@ -1012,10 +1020,13 @@ func appliedRules(lines []rewrite.TraceLine) (bool, []int64) {
 	return rewritten, ids
 }
 
-// newExchangeID names a recorded exchange: unix seconds plus a rolling sequence.
+// newExchangeID names a recorded exchange. Nanosecond time plus the full
+// rolling sequence: a seconds+seq%10000 form collided (and INSERT OR REPLACE
+// silently overwrote the older exchange) past 10k exchanges in one second
+// or on a restart inside the same second.
 func (t *Traffic) newExchangeID(now time.Time) string {
 	n := t.seq.Add(1)
-	return fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	return fmt.Sprintf("%d-%d", now.UnixNano(), n)
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in

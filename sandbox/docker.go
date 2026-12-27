@@ -1916,19 +1916,34 @@ func (b *DockerBackend) killWorkerByProcScan(ctx context.Context, workerID strin
 	if err != nil {
 		return err
 	}
+	if sresp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(sresp.Body, 4096))
+		sresp.Body.Close()
+		return fmt.Errorf("kill exec start: HTTP %d: %s", sresp.StatusCode, string(raw))
+	}
 	_, _ = io.Copy(io.Discard, sresp.Body)
 	sresp.Body.Close()
 
-	insResp, err := b.dockerDo(context.Background(), http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
+	ictx, icancel := context.WithTimeout(ctx, 5*time.Second)
+	defer icancel()
+	insResp, err := b.dockerDo(ictx, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
 	if err != nil {
 		return err
 	}
 	defer insResp.Body.Close()
+	if insResp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(insResp.Body, 4096))
+		return fmt.Errorf("kill exec inspect: HTTP %d: %s", insResp.StatusCode, string(raw))
+	}
 	var ins struct {
-		ExitCode int `json:"ExitCode"`
+		Running  bool `json:"Running"`
+		ExitCode int  `json:"ExitCode"`
 	}
 	if err := json.NewDecoder(insResp.Body).Decode(&ins); err != nil {
 		return err
+	}
+	if ins.Running {
+		return fmt.Errorf("kill-uid still running after start returned")
 	}
 	if ins.ExitCode != 0 {
 		return fmt.Errorf("kill-uid exited %d", ins.ExitCode)

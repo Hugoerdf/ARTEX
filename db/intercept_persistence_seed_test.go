@@ -10,6 +10,7 @@ func TestSeedPersistenceApprovalRulesIsIdempotent(t *testing.T) {
 		"[built-in] Persistent change: custom tool",
 		"[built-in] Persistent change: MCP server",
 		"[built-in] Persistent change: skill",
+		"[built-in] Destructive change: delete assets by host",
 	}
 	for range 2 {
 		if _, err := d.Exec(`DELETE FROM settings WHERE key = 'intercept_persistence_rules_v1'`); err != nil {

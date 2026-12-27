@@ -125,7 +125,7 @@ func (s *socks5Server) newUDPAssociationID(started time.Time) string {
 	} else {
 		n = fallbackUDPAssocSeq.Add(1)
 	}
-	return fmt.Sprintf("udpa-%d-%04d", started.UnixMilli(), n%10000)
+	return fmt.Sprintf("udpa-%d-%d", started.UnixNano(), n)
 }
 
 func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost string, reqPort int) {
